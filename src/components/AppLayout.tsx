@@ -95,7 +95,7 @@ export function AppLayout({
   };
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f4f7fc] text-[#0f172a]">
+    <div className="print-layout-root min-h-screen flex flex-col bg-[#f4f7fc] text-[#0f172a]">
       <TopCreditStrip />
 
       {(isOffline || offlineQueueCount > 0) && (
@@ -164,7 +164,7 @@ export function AppLayout({
         </div>
       </header>
 
-      <div className="flex-1 flex min-h-0">
+      <div className="print-layout-body flex-1 flex min-h-0">
         <aside className="w-64 shrink-0 bg-[#edf3fd] border-l border-blue-100 p-3 flex flex-col gap-1 no-print">
           <nav className="flex flex-col gap-1" aria-label="القائمة الرئيسية">
             {navItems
@@ -191,7 +191,7 @@ export function AppLayout({
           </nav>
         </aside>
 
-        <main className="flex-1 min-w-0 p-6 md:p-8 overflow-y-auto">
+        <main className="print-layout-main flex-1 min-w-0 p-6 md:p-8 overflow-y-auto">
           <div className="max-w-7xl mx-auto">{children}</div>
         </main>
       </div>

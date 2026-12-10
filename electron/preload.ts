@@ -7,4 +7,7 @@ contextBridge.exposeInMainWorld('edificeDesktop', {
   chooseBackupDir: () => ipcRenderer.invoke('edifice:chooseBackupDir'),
   setMode: (cfg: { mode: 'director' | 'observer'; serverUrl?: string }) =>
     ipcRenderer.invoke('edifice:setMode', cfg),
+  printPage: () => ipcRenderer.invoke('edifice:printPage'),
+  previewPdf: () => ipcRenderer.invoke('edifice:previewPdf'),
+  savePdf: () => ipcRenderer.invoke('edifice:savePdf'),
 });

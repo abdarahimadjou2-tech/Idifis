@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Calendar, GraduationCap, MessageCircle, Printer, Send } from 'lucide-react';
-import { apiRequest, openWhatsAppProtocol } from '../lib/api';
+import { ArrowRight, Calendar, Eye, GraduationCap, MessageCircle, Printer, Send } from 'lucide-react';
+import {
+  apiRequest,
+  getDesktopBridge,
+  openWhatsAppProtocol,
+  previewPrintPdf,
+  triggerPrintPage,
+} from '../lib/api';
 import {
   buildTeacherAbsenceMessageText,
   buildWhatsAppDesktopUrl,
@@ -183,7 +189,9 @@ export function TeacherProfilePage({
       notify('success', 'تم الدفع بنجاح');
       setReceiptPayout(payout);
       await load();
-      setTimeout(() => window.print(), 250);
+      setTimeout(() => {
+        void triggerPrintPage();
+      }, 250);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر إجراء الدفع');
     } finally {
@@ -472,7 +480,9 @@ export function TeacherProfilePage({
                         type="button"
                         onClick={() => {
                           setReceiptPayout(pay);
-                          setTimeout(() => window.print(), 200);
+                          setTimeout(() => {
+                            void triggerPrintPage();
+                          }, 200);
                         }}
                         className="px-3 py-1.5 rounded-lg border border-blue-200 text-blue-800 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1"
                       >
@@ -538,10 +548,26 @@ export function TeacherProfilePage({
               </div>
             </div>
 
-            <div className="flex gap-2 pt-4 no-print">
+            <div className="flex flex-wrap gap-2 pt-4 no-print">
+              {getDesktopBridge()?.previewPdf && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    previewPrintPdf().catch(() => {
+                      notify('error', 'تعذر فتح معاينة PDF');
+                    });
+                  }}
+                  className="py-2.5 px-4 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-semibold text-sm flex items-center justify-center gap-2"
+                >
+                  <Eye className="w-4 h-4" />
+                  <span>معاينة PDF</span>
+                </button>
+              )}
               <button
                 type="button"
-                onClick={() => window.print()}
+                onClick={() => {
+                  void triggerPrintPage();
+                }}
                 className="flex-1 py-2.5 rounded-xl bg-[#1d4ed8] text-white font-semibold text-sm flex items-center justify-center gap-2"
               >
                 <Printer className="w-4 h-4" />

@@ -138,3 +138,41 @@ export function openWhatsAppProtocol(url: string) {
   link.click();
   document.body.removeChild(link);
 }
+
+export interface EdificeDesktopBridge {
+  isElectron?: boolean;
+  openWhatsApp?: (url: string) => void;
+  printPage?: () => Promise<boolean>;
+  previewPdf?: () => Promise<boolean>;
+  savePdf?: () => Promise<string | null>;
+}
+
+export function getDesktopBridge(): EdificeDesktopBridge | undefined {
+  return (window as unknown as { edificeDesktop?: EdificeDesktopBridge }).edificeDesktop;
+}
+
+export async function triggerPrintPage(): Promise<void> {
+  const desktop = getDesktopBridge();
+  if (desktop?.printPage) {
+    await desktop.printPage();
+    return;
+  }
+  window.print();
+}
+
+export async function previewPrintPdf(): Promise<boolean> {
+  const desktop = getDesktopBridge();
+  if (desktop?.previewPdf) {
+    return desktop.previewPdf();
+  }
+  return false;
+}
+
+export async function savePrintPdf(): Promise<string | null> {
+  const desktop = getDesktopBridge();
+  if (desktop?.savePdf) {
+    return desktop.savePdf();
+  }
+  return null;
+}
+

@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { startSchoolServer } from '../server';
 
@@ -145,6 +146,49 @@ ipcMain.handle('edifice:setMode', async (_event, cfg: DesktopModeConfig) => {
     await mainWindow.loadURL(cfg.serverUrl);
   }
   return true;
+});
+
+ipcMain.handle('edifice:printPage', async () => {
+  if (!mainWindow) return false;
+  return await new Promise<boolean>((resolve) => {
+    mainWindow!.webContents.print(
+      { silent: false, printBackground: true },
+      (success) => resolve(success)
+    );
+  });
+});
+
+ipcMain.handle('edifice:previewPdf', async () => {
+  if (!mainWindow) return false;
+  const pdfBuffer = await mainWindow.webContents.printToPDF({
+    printBackground: true,
+    pageSize: 'A4',
+    preferCSSPageSize: true,
+  });
+  const tmpPath = path.join(os.tmpdir(), `edifice-print-${Date.now()}.pdf`);
+  fs.writeFileSync(tmpPath, pdfBuffer);
+  const errMsg = await shell.openPath(tmpPath);
+  if (errMsg) {
+    throw new Error(errMsg);
+  }
+  return true;
+});
+
+ipcMain.handle('edifice:savePdf', async () => {
+  if (!mainWindow) return null;
+  const pdfBuffer = await mainWindow.webContents.printToPDF({
+    printBackground: true,
+    pageSize: 'A4',
+    preferCSSPageSize: true,
+  });
+  const result = await dialog.showSaveDialog(mainWindow, {
+    title: 'حفظ ملف الطباعة PDF',
+    defaultPath: `edifice-cards-${new Date().toISOString().slice(0, 10)}.pdf`,
+    filters: [{ name: 'PDF Files', extensions: ['pdf'] }],
+  });
+  if (result.canceled || !result.filePath) return null;
+  fs.writeFileSync(result.filePath, pdfBuffer);
+  return result.filePath;
 });
 
 app.whenReady().then(createWindow);
