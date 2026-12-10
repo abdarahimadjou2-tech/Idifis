@@ -125,10 +125,10 @@ export function AppLayout({
           <SchoolLogo size="md" />
           <div>
             <div className="font-display text-lg font-bold text-slate-900 leading-tight whitespace-nowrap">
-              مدرسة إيديفيس الأخضرية
+              EDIFICE ELITE
             </div>
             <div className="text-[11px] font-semibold tracking-wider text-blue-700 whitespace-nowrap">
-              ECOLE EDIFICE LAKHDARIA
+              مدرسة إيديفيس إيليت
             </div>
           </div>
         </div>

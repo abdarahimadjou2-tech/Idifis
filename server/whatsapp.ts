@@ -136,7 +136,7 @@ export class WhatsAppAutoSender {
         ...(version ? { version } : {}),
         auth: state,
         logger: silentLogger as never,
-        browser: ['Ecole Edifice', 'Desktop', '1.0.0'],
+        browser: ['EDIFICE ELITE', 'Desktop', '1.0.0'],
         printQRInTerminal: false,
       });
 

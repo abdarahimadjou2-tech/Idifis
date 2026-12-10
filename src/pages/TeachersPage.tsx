@@ -504,9 +504,9 @@ export function TeacherProfilePage({
           <div className="bg-white rounded-2xl border border-blue-200 max-w-xl w-full p-8 space-y-6 shadow-xl print:shadow-none print:border-0">
             <div className="text-center border-b border-slate-200 pb-4">
               <h2 className="font-display text-2xl font-bold text-slate-900">
-                مدرسة إيديفيس الأخضرية
+                EDIFICE ELITE
               </h2>
-              <div className="text-xs text-slate-500">ECOLE EDIFICE LAKHDARIA</div>
+              <div className="text-xs text-slate-500">مدرسة إيديفيس إيليت</div>
               <div className="mt-3 text-lg font-bold text-blue-800">وصل تسليم مستحقات أستاذ</div>
             </div>
 

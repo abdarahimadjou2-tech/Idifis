@@ -236,8 +236,8 @@ export function PrintCardsPage({
               (code) => `
             <div class="card">
               <div class="card-header">
-                <div class="school-ar">مدرسة إيديفيس الأخضرية</div>
-                <div class="school-fr">ECOLE EDIFICE LAKHDARIA</div>
+                <div class="school-ar">EDIFICE ELITE</div>
+                <div class="school-fr">مدرسة إيديفيس إيليت</div>
               </div>
               <div class="card-fields">
                 <div>الإسم: ......................................</div>
@@ -257,7 +257,7 @@ export function PrintCardsPage({
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
-  <title>بطاقات التلاميذ — مدرسة إيديفيس الأخضرية</title>
+  <title>بطاقات التلاميذ — EDIFICE ELITE</title>
   <style>
     @page { size: A4 portrait; margin: 10mm; }
     * { box-sizing: border-box; }
@@ -364,7 +364,7 @@ export function PrintCardsPage({
               return `
             <div class="card">
               <div class="card-header">
-                <div class="school-ar">مدرسة إيديفيس الأخضرية</div>
+                <div class="school-ar">EDIFICE ELITE</div>
                 <div class="pkg-tag">باركود الباقة · الدفع بالحصة</div>
               </div>
               <div class="card-fields">
@@ -385,7 +385,7 @@ export function PrintCardsPage({
 <html lang="ar" dir="rtl">
 <head>
   <meta charset="UTF-8" />
-  <title>باركودات الباقات (الدفع بالحصة) — مدرسة إيديفيس الأخضرية</title>
+  <title>باركودات الباقات (الدفع بالحصة) — EDIFICE ELITE</title>
   <style>
     @page { size: A4 portrait; margin: 10mm; }
     * { box-sizing: border-box; }
@@ -579,10 +579,10 @@ export function PrintCardsPage({
                       >
                         <div className="text-center border-b border-blue-100 pb-2">
                           <div className="font-display font-bold text-base text-blue-900">
-                            مدرسة إيديفيس الأخضرية
+                            EDIFICE ELITE
                           </div>
                           <div className="text-[10px] text-blue-700 font-semibold">
-                            ECOLE EDIFICE LAKHDARIA
+                            مدرسة إيديفيس إيليت
                           </div>
                         </div>
 
@@ -658,10 +658,10 @@ export function PrintCardsPage({
                             >
                               <div className="text-center border-b border-blue-100 pb-1.5">
                                 <div className="font-display font-bold text-sm text-blue-900">
-                                  مدرسة إيديفيس الأخضرية
+                                  EDIFICE ELITE
                                 </div>
                                 <div className="text-[10px] text-blue-700 font-semibold">
-                                  ECOLE EDIFICE LAKHDARIA
+                                  مدرسة إيديفيس إيليت
                                 </div>
                               </div>
 
@@ -831,7 +831,7 @@ export function PrintCardsPage({
                         >
                           <div className="text-center border-b border-blue-100 pb-2">
                             <div className="font-display font-bold text-base text-blue-900">
-                              مدرسة إيديفيس الأخضرية
+                              EDIFICE ELITE
                             </div>
                             <div className="text-[11px] text-emerald-700 font-bold mt-0.5">
                               باركود الباقة · الدفع بالحصة
@@ -920,7 +920,7 @@ export function PrintCardsPage({
                               >
                                 <div className="text-center border-b border-blue-100 pb-1.5">
                                   <div className="font-display font-bold text-sm text-blue-900">
-                                    مدرسة إيديفيس الأخضرية
+                                    EDIFICE ELITE
                                   </div>
                                   <div className="text-[10px] text-emerald-700 font-bold">
                                     باركود الباقة · الدفع بالحصة

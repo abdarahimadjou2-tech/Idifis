@@ -2832,7 +2832,7 @@ export class SchoolStore {
     };
     return {
       schemaVersion: 1,
-      school: 'ECOLE EDIFICE LAKHDARIA',
+      school: 'EDIFICE ELITE',
       exportedAt: this.nowIso(),
       tables,
     };

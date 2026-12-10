@@ -15,7 +15,7 @@ export function SchoolLogo({ size = 'md' }: SchoolLogoProps) {
     return (
       <div
         className={`${dims} rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center shrink-0`}
-        aria-label="شعار مدرسة إيديفيس الأخضرية"
+        aria-label="شعار EDIFICE ELITE"
       >
         <svg viewBox="0 0 64 64" className="w-4/5 h-4/5" fill="none">
           <path
@@ -36,7 +36,7 @@ export function SchoolLogo({ size = 'md' }: SchoolLogoProps) {
   return (
     <img
       src={LOGO_PATH}
-      alt="شعار مدرسة إيديفيس الأخضرية"
+      alt="شعار EDIFICE ELITE"
       referrerPolicy="no-referrer"
       onError={() => setImgFailed(true)}
       className={`${dims} rounded-xl object-contain bg-white border border-blue-100 p-0.5 shrink-0`}

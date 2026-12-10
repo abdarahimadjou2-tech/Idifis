@@ -1,5 +1,5 @@
-appId: dz.edifice.lakhdaria
-productName: مدرسة إيديفيس الأخضرية
+appId: dz.edifice.elite
+productName: EDIFICE ELITE
 directories:
   output: release
 files:
@@ -15,12 +15,12 @@ win:
       arch:
         - x64
   icon: electron/assets/icon.ico
-  artifactName: Ecole-Edifice-Lakhdaria-Setup-${version}.${ext}
+  artifactName: EDIFICE-ELITE-Setup-${version}.${ext}
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: مدرسة إيديفيس الأخضرية
+  shortcutName: EDIFICE ELITE
   installerIcon: electron/assets/icon.ico
   uninstallerIcon: electron/assets/icon.ico

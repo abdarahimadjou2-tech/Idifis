@@ -189,7 +189,7 @@ test('Attendance and absence WhatsApp message formatting', () => {
     totalSessions: 4,
     creditRemaining: 500,
   });
-  assert.match(attMsg, /مدرسة إيديفيس الأخضرية/);
+  assert.match(attMsg, /EDIFICE ELITE/);
   assert.match(attMsg, /تم تسجيل حضور التلميذ «أمين بن علي»/);
   assert.match(attMsg, /الحصص المتبقية: 3 من 4/);
   assert.match(attMsg, /المبلغ المتبقي: 500 دج/);

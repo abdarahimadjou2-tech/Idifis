@@ -241,7 +241,7 @@ export default function App() {
   if (!authStatus) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#f4f7fc] text-slate-600 text-sm font-semibold">
-        جارٍ تشغيل نظام مدرسة إيديفيس الأخضرية…
+        جارٍ تشغيل نظام EDIFICE ELITE…
       </div>
     );
   }

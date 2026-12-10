@@ -277,10 +277,10 @@ export function AuthScreens({
           <div className="flex flex-col items-center text-center mb-6">
             <SchoolLogo size="lg" />
             <h1 className="font-display text-2xl font-bold text-slate-900 mt-4">
-              مدرسة إيديفيس الأخضرية
+              EDIFICE ELITE
             </h1>
             <p className="text-xs font-semibold tracking-wider text-blue-700 mt-0.5">
-              ECOLE EDIFICE LAKHDARIA
+              مدرسة إيديفيس إيليت
             </p>
             <div className="mt-3">
               <PWAInstallButton />

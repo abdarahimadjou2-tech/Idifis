@@ -149,7 +149,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
   // ==================== PUBLIC AUTH & PAIRING ====================
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, school: 'ECOLE EDIFICE LAKHDARIA' });
+    res.json({ ok: true, school: 'EDIFICE ELITE' });
   });
 
   app.get('/api/auth/status', (_req, res) => {
@@ -963,7 +963,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       const { Bonjour } = await import('bonjour-service');
       const bonjour = new Bonjour();
       const svc = bonjour.publish({
-        name: 'Ecole-Edifice-Lakhdaria',
+        name: 'EDIFICE-ELITE',
         type: 'edifice-school',
         port,
         txt: { app: 'edifice' },
@@ -983,7 +983,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
 
   await new Promise<void>((resolve) => {
     server.listen(port, '0.0.0.0', () => {
-      console.log(`Ecole Edifice Lakhdaria server listening on http://0.0.0.0:${port}`);
+      console.log(`EDIFICE ELITE server listening on http://0.0.0.0:${port}`);
       resolve();
     });
   });

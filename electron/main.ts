@@ -37,7 +37,7 @@ async function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
-    title: 'مدرسة إيديفيس الأخضرية',
+    title: 'EDIFICE ELITE',
     ...(fs.existsSync(iconCandidate) ? { icon: iconCandidate } : {}),
     autoHideMenuBar: true,
     webPreferences: {
@@ -87,7 +87,7 @@ async function createWindow() {
     });
   } catch (err) {
     dialog.showErrorBox(
-      'تعذر تشغيل خادم مدرسة إيديفيس',
+      'تعذر تشغيل خادم EDIFICE ELITE',
       err instanceof Error ? err.message : 'تأكد أن المنفذ 3000 غير مستخدم من برنامج آخر.'
     );
     app.quit();

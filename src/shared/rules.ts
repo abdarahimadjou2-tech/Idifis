@@ -231,7 +231,7 @@ export function buildAttendanceMessageText(params: {
   creditRemaining: number;
 }): string {
   const lines = [
-    '🏫 مدرسة إيديفيس الأخضرية',
+    '🏫 EDIFICE ELITE',
     '',
     `✅ تم تسجيل حضور التلميذ «${params.studentName}»`,
     `📚 المادة: ${params.subjectName}`,
@@ -254,7 +254,7 @@ export function buildTeacherAbsenceMessageText(params: {
 }): string {
   const noteLine = params.note.trim() ? `📝 ${params.note.trim()}` : '📝 لا توجد ملاحظات إضافية';
   return [
-    '🏫 مدرسة إيديفيس الأخضرية',
+    '🏫 EDIFICE ELITE',
     '',
     '📢 إعلام بغياب الأستاذ',
     `نُعلمكم أن حصة «${params.subjectName}» مع الأستاذ ${params.teacherName}`,

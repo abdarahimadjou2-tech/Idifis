@@ -21,8 +21,8 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'مدرسة إيديفيس الأخضرية',
-          short_name: 'إيديفيس',
+          name: 'EDIFICE ELITE',
+          short_name: 'EDIFICE ELITE',
           description: 'نظام إدارة مدرسة دروس دعم خاصة يعمل محلياً دون إنترنت',
           theme_color: '#1d4ed8',
           background_color: '#f4f7fc',
