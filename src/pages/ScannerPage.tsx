@@ -1,0 +1,570 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  MessageCircle,
+  QrCode,
+  RefreshCw,
+  Search,
+  User,
+  XCircle,
+} from 'lucide-react';
+import {
+  apiRequest,
+  enqueueOfflineScan,
+  openWhatsAppProtocol,
+  SCANNER_BANNER_PATH,
+} from '../lib/api';
+import { buildWhatsAppDesktopUrl, formatArabicDateTime } from '../shared/rules';
+import {
+  PackageItem,
+  ScanOutcome,
+  Student,
+  Subscription,
+} from '../shared/types';
+
+interface ScannerPageProps {
+  refreshTick: number;
+  isOffline: boolean;
+  onOfflineQueueChange: () => void;
+  onOpenStudentProfile: (studentId: number) => void;
+  notify: (type: 'success' | 'error', msg: string) => void;
+}
+
+export function ScannerPage({
+  refreshTick,
+  isOffline,
+  onOfflineQueueChange,
+  onOpenStudentProfile,
+  notify,
+}: ScannerPageProps) {
+  const [bannerError, setBannerError] = useState(false);
+  const [todayCount, setTodayCount] = useState(0);
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [scanning, setScanning] = useState(false);
+  const [outcome, setOutcome] = useState<ScanOutcome | null>(null);
+
+  // Scan without card (search by name)
+  const [nameQuery, setNameQuery] = useState('');
+  const [students, setStudents] = useState<Student[]>([]);
+
+  // Renewal modal
+  const [renewTarget, setRenewTarget] = useState<Subscription | null>(null);
+  const [packages, setPackages] = useState<PackageItem[]>([]);
+  const [renewPkgId, setRenewPkgId] = useState<number>(0);
+  const [renewPaid, setRenewPaid] = useState<string>('');
+  const [renewBusy, setRenewBusy] = useState(false);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const loadMeta = useCallback(async () => {
+    try {
+      const [dash, studs, cat] = await Promise.all([
+        apiRequest<{ todayAttendanceCount: number }>('/api/dashboard'),
+        apiRequest<Student[]>('/api/students'),
+        apiRequest<{ packages: PackageItem[] }>('/api/catalog'),
+      ]);
+      setTodayCount(dash.todayAttendanceCount);
+      setStudents(studs);
+      setPackages(cat.packages);
+    } catch {
+      // keep existing state when offline
+    }
+  }, []);
+
+  useEffect(() => {
+    loadMeta();
+  }, [loadMeta, refreshTick]);
+
+  // Keep barcode input focused whenever modals are closed
+  useEffect(() => {
+    if (!renewTarget && outcome?.status !== 'choose_subject') {
+      inputRef.current?.focus();
+    }
+  }, [renewTarget, outcome]);
+
+  const executeScan = async (payload: {
+    barcode?: string;
+    studentId?: number;
+    subscriptionId?: number;
+  }) => {
+    const mutationId = crypto.randomUUID();
+
+    if (isOffline || !navigator.onLine) {
+      enqueueOfflineScan({
+        clientMutationId: mutationId,
+        ...payload,
+        queuedAt: new Date().toISOString(),
+      });
+      onOfflineQueueChange();
+      setBarcodeInput('');
+      notify('success', 'تم حفظ عملية المسح محلياً وسيتم إرسالها تلقائيا عند عودة الاتصال');
+      inputRef.current?.focus();
+      return;
+    }
+
+    setScanning(true);
+    try {
+      const res = await apiRequest<ScanOutcome>('/api/scan', {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, clientMutationId: mutationId }),
+      });
+      setOutcome(res);
+      setBarcodeInput('');
+      if (res.status === 'success') {
+        await loadMeta();
+      }
+    } catch (err) {
+      if (!navigator.onLine) {
+        enqueueOfflineScan({
+          clientMutationId: mutationId,
+          ...payload,
+          queuedAt: new Date().toISOString(),
+        });
+        onOfflineQueueChange();
+        notify('success', 'انقطع الاتصال — حُفظت العملية في الطابور المحلي');
+      } else {
+        notify('error', err instanceof Error ? err.message : 'تعذر قراءة البطاقة');
+      }
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleBarcodeSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = barcodeInput.trim();
+    if (!code) return;
+    executeScan({ barcode: code });
+  };
+
+  const matchingStudents = useMemo(() => {
+    const q = nameQuery.trim().toLowerCase();
+    if (!q) return [];
+    return students.filter((s) => s.fullName.toLowerCase().includes(q)).slice(0, 12);
+  }, [students, nameQuery]);
+
+  const subjectPackages = useMemo(() => {
+    if (!renewTarget) return [];
+    return packages.filter((p) => p.subjectId === renewTarget.subjectId);
+  }, [packages, renewTarget]);
+
+  const openRenewModal = (sub: Subscription) => {
+    setRenewTarget(sub);
+    const matching = packages.filter((p) => p.subjectId === sub.subjectId);
+    if (matching.length > 0) {
+      setRenewPkgId(matching[0].id);
+      setRenewPaid(String(matching[0].price));
+    } else {
+      setRenewPkgId(0);
+      setRenewPaid('0');
+    }
+  };
+
+  const handleConfirmRenew = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renewTarget || !renewPkgId) return;
+    setRenewBusy(true);
+    try {
+      await apiRequest(`/api/subscriptions/${renewTarget.id}/renew`, {
+        method: 'POST',
+        body: JSON.stringify({
+          packageId: renewPkgId,
+          paidAmount: Number(renewPaid || 0),
+        }),
+      });
+      notify('success', 'تم تجديد الاشتراك بنجاح');
+      setRenewTarget(null);
+      setOutcome(null);
+      await loadMeta();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تجديد الاشتراك');
+    } finally {
+      setRenewBusy(false);
+    }
+  };
+
+  const resetForNextScan = () => {
+    setOutcome(null);
+    setBarcodeInput('');
+    setTimeout(() => inputRef.current?.focus(), 30);
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* Wide Banner */}
+      <div className="relative rounded-2xl overflow-hidden border border-blue-200 bg-gradient-to-l from-blue-950 via-blue-900 to-blue-800 text-white shadow-sm min-h-[170px] flex items-end">
+        {!bannerError && (
+          <img
+            src={SCANNER_BANNER_PATH}
+            alt="تلميذ يمسح بطاقته عند مدخل المدرسة"
+            referrerPolicy="no-referrer"
+            onError={() => setBannerError(true)}
+            className="absolute inset-0 w-full h-full object-cover opacity-25"
+          />
+        )}
+        <div className="relative z-10 w-full p-6 bg-gradient-to-t from-blue-950/90 via-blue-900/55 to-transparent flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <h1 className="font-display text-2xl md:text-3xl font-bold">ماسح الحضور</h1>
+            <p className="text-sm text-blue-100 mt-1">
+              امسح البطاقة فقط — البرنامج يتعرف على التلميذ والمادة حسب جدول الأقسام
+            </p>
+          </div>
+          <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-xl px-4 py-2.5 text-center shrink-0">
+            <div className="text-xs text-blue-100">حضور اليوم</div>
+            <div className="text-2xl font-bold tabular-nums">{todayCount}</div>
+          </div>
+        </div>
+      </div>
+
+      {/* Main Scan Input Card */}
+      <section className="bg-white rounded-2xl border border-blue-100 p-6 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
+        <form onSubmit={handleBarcodeSubmit} className="space-y-3">
+          <div className="flex items-center justify-between">
+            <label htmlFor="scanner-barcode-input" className="text-sm font-bold text-slate-800">
+              قارئ الباركود
+            </label>
+            <span
+              className={`text-xs font-bold ${scanning ? 'text-amber-600' : 'text-emerald-700'}`}
+            >
+              {scanning ? 'جارٍ التحقق…' : 'جاهز للمسح'}
+            </span>
+          </div>
+
+          <div className="flex gap-3">
+            <div className="relative flex-1">
+              <QrCode className="w-6 h-6 text-blue-700 absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                ref={inputRef}
+                id="scanner-barcode-input"
+                type="text"
+                autoFocus
+                value={barcodeInput}
+                onChange={(e) => setBarcodeInput(e.target.value)}
+                placeholder="امسح البطاقة هنا أو أدخل الرقم ثم اضغط Enter"
+                className="w-full pr-12 pl-4 py-4 rounded-xl border-2 border-blue-400 bg-blue-50/40 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 text-xl font-bold text-center tabular-nums"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={scanning || !barcodeInput.trim()}
+              className="px-6 py-4 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-bold text-sm transition-colors disabled:opacity-50 shrink-0"
+            >
+              تحقق
+            </button>
+          </div>
+        </form>
+
+        {/* Big 4-State Result Window */}
+        {outcome && outcome.status !== 'choose_subject' && (
+          <div className="mt-6">
+            {outcome.status === 'success' && (
+              <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-50 p-6 space-y-4">
+                <div className="flex items-center gap-3 text-emerald-900">
+                  <CheckCircle2 className="w-9 h-9 text-emerald-600 shrink-0" />
+                  <div>
+                    <h2 className="font-display text-2xl font-bold">تم تسجيل الحضور</h2>
+                    <div className="text-sm text-emerald-800">
+                      الحضور والرسالة محفوظان على الجهاز
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white/80 rounded-xl p-4 border border-emerald-200">
+                  <div>
+                    <div className="text-xs text-slate-500">التلميذ</div>
+                    <div className="font-bold text-slate-900">{outcome.student.fullName}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">المادة</div>
+                    <div className="font-bold text-slate-900">
+                      {outcome.subscription.subjectName}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">الوقت</div>
+                    <div className="font-bold text-slate-900 tabular-nums">
+                      {formatArabicDateTime(outcome.attendance.attendedAt)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-slate-500">الحصص المتبقية</div>
+                    <div className="font-bold text-blue-700 text-lg tabular-nums">
+                      {outcome.subscription.remainingSessions} من{' '}
+                      {outcome.subscription.totalSessions}
+                    </div>
+                  </div>
+                </div>
+
+                {outcome.creditRemaining > 0 && (
+                  <div className="rounded-xl bg-red-100 border border-red-300 px-4 py-3 text-red-900 font-bold text-sm flex items-center gap-2">
+                    <AlertTriangle className="w-5 h-5 text-red-700 shrink-0" />
+                    <span className="tabular-nums">
+                      تنبيه: يوجد دين (كريدي) بقيمة {outcome.creditRemaining} دج
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudentProfile(outcome.student.id)}
+                    className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold text-sm flex items-center gap-2"
+                  >
+                    <User className="w-4 h-4" />
+                    <span>ملف التلميذ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const url = buildWhatsAppDesktopUrl(
+                        outcome.student.parentPhone,
+                        outcome.message.body
+                      );
+                      openWhatsAppProtocol(url);
+                      apiRequest(`/api/messages/${outcome.message.id}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ status: 'opened' }),
+                      }).catch(() => {});
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
+                  >
+                    <MessageCircle className="w-4 h-4" />
+                    <span>إرسال رسالة للولي</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetForNextScan}
+                    className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+                  >
+                    متابعة المسح
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {outcome.status === 'depleted' && (
+              <div className="rounded-2xl border-2 border-red-400 bg-red-50 p-6 space-y-4">
+                <div className="flex items-center gap-3 text-red-900">
+                  <XCircle className="w-9 h-9 text-red-600 shrink-0" />
+                  <div>
+                    <h2 className="font-display text-2xl font-bold">انتهى رصيد الحصص</h2>
+                    <p className="text-sm text-red-800">{outcome.student.fullName}</p>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {outcome.subscriptions.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl p-3.5 border border-red-200"
+                    >
+                      <div className="text-sm font-bold text-slate-900">
+                        {sub.subjectName} — المتبقي: 0 / {sub.totalSessions}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openRenewModal(sub)}
+                        className="px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-xs flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>تجديد الاشتراك</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    onClick={() => onOpenStudentProfile(outcome.student.id)}
+                    className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-800 font-semibold text-sm"
+                  >
+                    ملف التلميذ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetForNextScan}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-semibold text-sm"
+                  >
+                    متابعة المسح
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {outcome.status === 'not_enrolled' && (
+              <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-6 space-y-3">
+                <h2 className="font-display text-xl font-bold text-amber-950">
+                  غير مسجل في هذه المادة
+                </h2>
+                <button
+                  type="button"
+                  onClick={resetForNextScan}
+                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm"
+                >
+                  متابعة المسح
+                </button>
+              </div>
+            )}
+
+            {outcome.status === 'unknown_card' && (
+              <div className="rounded-2xl border-2 border-red-300 bg-red-50 p-6 space-y-3">
+                <h2 className="font-display text-xl font-bold text-red-900">بطاقة غير معروفة</h2>
+                <p className="text-sm text-red-800">
+                  هذه البطاقة غير مرتبطة بأي تلميذ في النظام.
+                </p>
+                <button
+                  type="button"
+                  onClick={resetForNextScan}
+                  className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-semibold text-sm"
+                >
+                  متابعة المسح
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Scan Without Card */}
+      <section className="bg-white rounded-2xl border border-blue-100 p-6 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)] space-y-4">
+        <h2 className="font-display text-lg font-bold text-slate-900">تسجيل الحضور بدون بطاقة</h2>
+        <div className="relative">
+          <Search className="w-5 h-5 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={nameQuery}
+            onChange={(e) => setNameQuery(e.target.value)}
+            placeholder="اكتب الاسم أو اللقب"
+            className="w-full pr-11 pl-4 py-2.5 rounded-xl border border-blue-200 focus:outline-none focus:ring-2 focus:ring-blue-600 text-sm"
+          />
+        </div>
+
+        {nameQuery.trim() !== '' && (
+          <div>
+            {matchingStudents.length === 0 ? (
+              <div className="text-sm text-slate-500 py-3">لا يوجد تلميذ بهذا الاسم</div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {matchingStudents.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => executeScan({ studentId: st.id })}
+                    className="px-4 py-2.5 rounded-xl bg-blue-50 hover:bg-[#1d4ed8] hover:text-white text-blue-900 border border-blue-200 font-semibold text-sm transition-colors"
+                  >
+                    {st.fullName} ({st.level})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Choose Subject Modal */}
+      {outcome?.status === 'choose_subject' && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-blue-100 max-w-md w-full p-6 space-y-4 shadow-xl">
+            <h2 className="font-display text-xl font-bold text-slate-900">اختر المادة</h2>
+            <p className="text-sm text-slate-600">
+              التلميذ: <strong>{outcome.student.fullName}</strong>
+            </p>
+            <div className="space-y-2">
+              {outcome.options.map((sub) => (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => executeScan({ subscriptionId: sub.id })}
+                  className="w-full flex items-center justify-between px-4 py-3 rounded-xl bg-blue-50 hover:bg-[#1d4ed8] hover:text-white text-slate-900 border border-blue-200 font-semibold text-sm transition-colors"
+                >
+                  <span>{sub.subjectName}</span>
+                  <span className="tabular-nums">
+                    المتبقي: {sub.remainingSessions} / {sub.totalSessions}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={resetForNextScan}
+              className="w-full py-2.5 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 font-semibold text-sm"
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Renew Subscription Modal */}
+      {renewTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmRenew}
+            className="bg-white rounded-2xl border border-blue-100 max-w-md w-full p-6 space-y-4 shadow-xl"
+          >
+            <h2 className="font-display text-xl font-bold text-slate-900">تجديد الاشتراك</h2>
+            <p className="text-sm text-slate-600">
+              المادة: <strong>{renewTarget.subjectName}</strong>
+            </p>
+
+            <div>
+              <label htmlFor="renew-pkg" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                الباقة
+              </label>
+              <select
+                id="renew-pkg"
+                value={renewPkgId}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  setRenewPkgId(id);
+                  const found = subjectPackages.find((p) => p.id === id);
+                  if (found) setRenewPaid(String(found.price));
+                }}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-blue-200 bg-white text-sm"
+              >
+                {subjectPackages.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} — {p.sessionsCount} حصص — {p.price} دج
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor="renew-paid" className="block text-sm font-semibold text-slate-700 mb-1.5">
+                المبلغ المدفوع (دج)
+              </label>
+              <input
+                id="renew-paid"
+                type="number"
+                min={0}
+                value={renewPaid}
+                onChange={(e) => setRenewPaid(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-blue-200 text-sm tabular-nums"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-2">
+              <button
+                type="submit"
+                disabled={renewBusy}
+                className="flex-1 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+              >
+                تأكيد التجديد
+              </button>
+              <button
+                type="button"
+                onClick={() => setRenewTarget(null)}
+                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-700 font-semibold text-sm"
+              >
+                إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </div>
+  );
+}

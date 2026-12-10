@@ -1,0 +1,1733 @@
+import Database from 'better-sqlite3';
+import crypto from 'crypto';
+import {
+  buildAttendanceMessageText,
+  calculateCredit,
+  calculateSessionValue,
+  calculateTeacherShare,
+  canRenewSubscription,
+  extractCounterFrom200Barcode,
+  filterUnpaidAttendancesForMonth,
+  generateEan13,
+  isValidAlgerianPhone,
+  isValidLevel,
+  resolveSubscriptionForScan,
+  validateCardAssignment,
+} from '../src/shared/rules';
+import {
+  AttendanceRecord,
+  GroupItem,
+  Level,
+  MessageQueueItem,
+  MessageStatus,
+  PackageItem,
+  PaymentRecord,
+  ScanOutcome,
+  Student,
+  Subject,
+  Subscription,
+  Teacher,
+  TeacherPayout,
+  UserPublic,
+  UserRole,
+} from '../src/shared/types';
+import { generateSalt, hashDeviceToken, hashPin, verifyPin } from './auth';
+
+export class SchoolStore {
+  constructor(public readonly db: Database.Database) {}
+
+  private nowIso(): string {
+    return new Date().toISOString();
+  }
+
+  private todayPrefix(date = new Date()): string {
+    const yyyy = date.getFullYear();
+    const mm = String(date.getMonth() + 1).padStart(2, '0');
+    const dd = String(date.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  }
+
+  // ================= AUTH & USERS =================
+
+  hasAnyUser(): boolean {
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
+    return row.cnt > 0;
+  }
+
+  listUsersPublic(): UserPublic[] {
+    return this.db
+      .prepare('SELECT id, name, role, createdAt FROM users ORDER BY role ASC, id ASC')
+      .all() as UserPublic[];
+  }
+
+  setupFirstDirector(name: string, pin: string): UserPublic {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم المدير كاملا');
+    if (!/^\d{4,}$/.test(pin.trim())) {
+      throw new Error('الرمز السري يجب أن يتكون من 4 أرقام على الأقل');
+    }
+
+    const tx = this.db.transaction(() => {
+      if (this.hasAnyUser()) {
+        throw new Error('تم إنشاء حساب المدير الرئيسي مسبقا');
+      }
+      const salt = generateSalt();
+      const pinHash = hashPin(pin.trim(), salt);
+      const createdAt = this.nowIso();
+      const info = this.db
+        .prepare('INSERT INTO users (name, role, pinHash, pinSalt, createdAt) VALUES (?, ?, ?, ?, ?)')
+        .run(cleanName, 'director', pinHash, salt, createdAt);
+      return {
+        id: Number(info.lastInsertRowid),
+        name: cleanName,
+        role: 'director' as UserRole,
+        createdAt,
+      };
+    });
+
+    return tx();
+  }
+
+  authenticateUser(userId: number, pin: string): UserPublic | null {
+    const row = this.db
+      .prepare('SELECT id, name, role, pinHash, pinSalt, createdAt FROM users WHERE id = ?')
+      .get(userId) as
+      | { id: number; name: string; role: UserRole; pinHash: string; pinSalt: string; createdAt: string }
+      | undefined;
+    if (!row) return null;
+    if (!verifyPin(pin.trim(), row.pinSalt, row.pinHash)) {
+      return null;
+    }
+    return {
+      id: row.id,
+      name: row.name,
+      role: row.role,
+      createdAt: row.createdAt,
+    };
+  }
+
+  createObserver(name: string, pin: string): UserPublic {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم المراقب');
+    if (!/^\d{4,}$/.test(pin.trim())) {
+      throw new Error('الرمز السري يجب أن يتكون من 4 أرقام على الأقل');
+    }
+    const salt = generateSalt();
+    const pinHash = hashPin(pin.trim(), salt);
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare('INSERT INTO users (name, role, pinHash, pinSalt, createdAt) VALUES (?, ?, ?, ?, ?)')
+      .run(cleanName, 'observer', pinHash, salt, createdAt);
+    return {
+      id: Number(info.lastInsertRowid),
+      name: cleanName,
+      role: 'observer',
+      createdAt,
+    };
+  }
+
+  deleteUser(userId: number, currentActorId: number): void {
+    if (userId === currentActorId) {
+      throw new Error('لا يمكن حذف الحساب النشط حاليا');
+    }
+    const target = this.db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as
+      | { role: UserRole }
+      | undefined;
+    if (!target) throw new Error('المستخدم غير موجود');
+    if (target.role === 'director') {
+      const dirCount = (
+        this.db.prepare("SELECT COUNT(*) as cnt FROM users WHERE role = 'director'").get() as {
+          cnt: number;
+        }
+      ).cnt;
+      if (dirCount <= 1) {
+        throw new Error('لا يمكن حذف المدير الرئيسي الوحيد');
+      }
+    }
+    this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  }
+
+  // ================= DEVICE PAIRING =================
+
+  getPairingCode(): string {
+    const row = this.db
+      .prepare("SELECT value FROM app_meta WHERE key = 'pairingCode'")
+      .get() as { value: string } | undefined;
+    if (row) return row.value;
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    this.db.prepare("INSERT INTO app_meta (key, value) VALUES ('pairingCode', ?)").run(code);
+    return code;
+  }
+
+  rotatePairingCode(): string {
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    this.db
+      .prepare("INSERT INTO app_meta (key, value) VALUES ('pairingCode', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(code);
+    return code;
+  }
+
+  pairObserverDevice(code: string, deviceName: string, ip: string): { deviceId: string; deviceToken: string } {
+    const expected = this.getPairingCode();
+    if (code.trim() !== expected) {
+      throw new Error('رمز الاقتران غير صحيح');
+    }
+    const deviceId = crypto.randomUUID();
+    const deviceToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashDeviceToken(deviceToken);
+    const now = this.nowIso();
+    this.db
+      .prepare(
+        'INSERT INTO paired_devices (id, name, ip, tokenHash, connectedAt, lastSeenAt, revoked) VALUES (?, ?, ?, ?, ?, ?, 0)'
+      )
+      .run(deviceId, deviceName.trim() || 'جهاز مراقب', ip || 'LAN', tokenHash, now, now);
+    return { deviceId, deviceToken };
+  }
+
+  verifyPairedDevice(deviceId: string, deviceToken: string): boolean {
+    const row = this.db
+      .prepare('SELECT tokenHash, revoked FROM paired_devices WHERE id = ?')
+      .get(deviceId) as { tokenHash: string; revoked: number } | undefined;
+    if (!row || row.revoked === 1) return false;
+    const hash = hashDeviceToken(deviceToken);
+    const a = Buffer.from(hash, 'hex');
+    const b = Buffer.from(row.tokenHash, 'hex');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+    this.db.prepare('UPDATE paired_devices SET lastSeenAt = ? WHERE id = ?').run(this.nowIso(), deviceId);
+    return true;
+  }
+
+  listPairedDevices() {
+    return this.db
+      .prepare('SELECT id, name, ip, connectedAt, lastSeenAt FROM paired_devices WHERE revoked = 0 ORDER BY connectedAt DESC')
+      .all() as Array<{ id: string; name: string; ip: string; connectedAt: string; lastSeenAt: string }>;
+  }
+
+  revokePairedDevice(deviceId: string): void {
+    this.db.prepare('UPDATE paired_devices SET revoked = 1 WHERE id = ?').run(deviceId);
+  }
+
+  // ================= CATALOG (TEACHERS, SUBJECTS, PACKAGES, GROUPS) =================
+
+  listTeachers(): Teacher[] {
+    return this.db.prepare('SELECT * FROM teachers ORDER BY name ASC').all() as Teacher[];
+  }
+
+  createTeacher(name: string, percentage: number): Teacher {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم الأستاذ');
+    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) {
+      throw new Error('النسبة يجب أن تكون بين 0 و 100');
+    }
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare('INSERT INTO teachers (name, percentage, createdAt) VALUES (?, ?, ?)')
+      .run(cleanName, percentage, createdAt);
+    return { id: Number(info.lastInsertRowid), name: cleanName, percentage, createdAt };
+  }
+
+  deleteTeacher(id: number): void {
+    const hasSubs = this.db
+      .prepare('SELECT COUNT(*) as cnt FROM subjects WHERE teacherId = ?')
+      .get(id) as { cnt: number };
+    if (hasSubs.cnt > 0) {
+      throw new Error('لا يمكن حذف أستاذ مرتبط بمواد حالية');
+    }
+    this.db.prepare('DELETE FROM teachers WHERE id = ?').run(id);
+  }
+
+  listSubjects(): Subject[] {
+    return this.db
+      .prepare(
+        `SELECT s.*, t.name as teacherName, t.percentage as teacherPercentage
+         FROM subjects s
+         JOIN teachers t ON t.id = s.teacherId
+         ORDER BY s.level ASC, s.name ASC`
+      )
+      .all() as Subject[];
+  }
+
+  createSubject(name: string, level: string, teacherId: number): Subject {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم المادة');
+    if (!isValidLevel(level)) throw new Error('المستوى غير صالح');
+    const teacher = this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(teacherId) as
+      | Teacher
+      | undefined;
+    if (!teacher) throw new Error('الأستاذ غير موجود');
+
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare('INSERT INTO subjects (name, level, teacherId, createdAt) VALUES (?, ?, ?, ?)')
+      .run(cleanName, level, teacherId, createdAt);
+    return {
+      id: Number(info.lastInsertRowid),
+      name: cleanName,
+      level,
+      teacherId,
+      teacherName: teacher.name,
+      teacherPercentage: teacher.percentage,
+      createdAt,
+    };
+  }
+
+  deleteSubject(id: number): void {
+    const hasSubs = this.db
+      .prepare('SELECT COUNT(*) as cnt FROM subscriptions WHERE subjectId = ?')
+      .get(id) as { cnt: number };
+    if (hasSubs.cnt > 0) {
+      throw new Error('لا يمكن حذف مادة مرتبطة باشتراكات تلاميذ');
+    }
+    this.db.prepare('DELETE FROM subjects WHERE id = ?').run(id);
+  }
+
+  listPackages(): PackageItem[] {
+    return this.db
+      .prepare('SELECT * FROM packages ORDER BY subjectId ASC, sessionsCount ASC')
+      .all() as PackageItem[];
+  }
+
+  createPackage(subjectId: number, name: string, sessionsCount: number, price: number): PackageItem {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم الباقة');
+    if (!Number.isInteger(sessionsCount) || sessionsCount <= 0) {
+      throw new Error('عدد الحصص يجب أن يكون عددا موجبا');
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      throw new Error('السعر غير صالح');
+    }
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare('INSERT INTO packages (subjectId, name, sessionsCount, price, createdAt) VALUES (?, ?, ?, ?, ?)')
+      .run(subjectId, cleanName, sessionsCount, price, createdAt);
+    return {
+      id: Number(info.lastInsertRowid),
+      subjectId,
+      name: cleanName,
+      sessionsCount,
+      price,
+      createdAt,
+    };
+  }
+
+  deletePackage(id: number): void {
+    const hasSubs = this.db
+      .prepare('SELECT COUNT(*) as cnt FROM subscriptions WHERE packageId = ?')
+      .get(id) as { cnt: number };
+    if (hasSubs.cnt > 0) {
+      throw new Error('لا يمكن حذف باقة مستعملة في اشتراكات حالية');
+    }
+    this.db.prepare('DELETE FROM packages WHERE id = ?').run(id);
+  }
+
+  listGroups(): GroupItem[] {
+    return this.db
+      .prepare('SELECT * FROM groups ORDER BY dayOfWeek ASC, timeHHMM ASC')
+      .all() as GroupItem[];
+  }
+
+  createGroup(subjectId: number, name: string, dayOfWeek: number, timeHHMM: string): GroupItem {
+    const cleanName = name.trim();
+    if (!cleanName) throw new Error('أدخل اسم القسم');
+    if (!Number.isInteger(dayOfWeek) || dayOfWeek < 0 || dayOfWeek > 6) {
+      throw new Error('اليوم غير صالح');
+    }
+    if (!/^\d{2}:\d{2}$/.test(timeHHMM.trim())) {
+      throw new Error('صيغة الساعة يجب أن تكون HH:MM');
+    }
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare('INSERT INTO groups (subjectId, name, dayOfWeek, timeHHMM, createdAt) VALUES (?, ?, ?, ?, ?)')
+      .run(subjectId, cleanName, dayOfWeek, timeHHMM.trim(), createdAt);
+    return {
+      id: Number(info.lastInsertRowid),
+      subjectId,
+      name: cleanName,
+      dayOfWeek,
+      timeHHMM: timeHHMM.trim(),
+      createdAt,
+    };
+  }
+
+  deleteGroup(id: number): void {
+    this.db.prepare('DELETE FROM groups WHERE id = ?').run(id);
+  }
+
+  // ================= BARCODES =================
+
+  generateNewBarcodes(count: number): string[] {
+    if (!Number.isInteger(count) || count < 1 || count > 120) {
+      throw new Error('عدد البطاقات يجب أن يكون بين 1 و 120');
+    }
+
+    const tx = this.db.transaction(() => {
+      const metaRow = this.db
+        .prepare("SELECT value FROM app_meta WHERE key = 'barcodeCounter'")
+        .get() as { value: string } | undefined;
+      let maxCounter = metaRow ? Number(metaRow.value) || 0 : 0;
+
+      const cardRows = this.db.prepare('SELECT barcode FROM cards').all() as Array<{ barcode: string }>;
+      for (const r of cardRows) {
+        const c = extractCounterFrom200Barcode(r.barcode);
+        if (c > maxCounter) maxCounter = c;
+      }
+      const subRows = this.db.prepare('SELECT DISTINCT barcode FROM subscriptions').all() as Array<{ barcode: string }>;
+      for (const r of subRows) {
+        const c = extractCounterFrom200Barcode(r.barcode);
+        if (c > maxCounter) maxCounter = c;
+      }
+
+      const codes: string[] = [];
+      for (let i = 0; i < count; i++) {
+        maxCounter += 1;
+        codes.push(generateEan13(maxCounter));
+      }
+
+      this.db
+        .prepare("INSERT INTO app_meta (key, value) VALUES ('barcodeCounter', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .run(String(maxCounter));
+
+      return codes;
+    });
+
+    return tx();
+  }
+
+  // ================= STUDENTS & SUBSCRIPTIONS =================
+
+  private hydrateStudent(row: {
+    id: number;
+    fullName: string;
+    parentPhone: string;
+    level: Level;
+    createdAt: string;
+  }): Student {
+    const cards = this.db
+      .prepare('SELECT barcode FROM cards WHERE studentId = ? ORDER BY createdAt ASC')
+      .all(row.id) as Array<{ barcode: string }>;
+    return {
+      ...row,
+      cards: cards.map((c) => c.barcode),
+    };
+  }
+
+  private getEnrichedSubscriptions(whereSql = '', params: unknown[] = []): Subscription[] {
+    return this.db
+      .prepare(
+        `SELECT sub.*,
+                subj.name as subjectName,
+                subj.level as subjectLevel,
+                subj.teacherId as teacherId,
+                t.name as teacherName,
+                pkg.name as packageName,
+                grp.name as groupName
+         FROM subscriptions sub
+         JOIN subjects subj ON subj.id = sub.subjectId
+         JOIN teachers t ON t.id = subj.teacherId
+         JOIN packages pkg ON pkg.id = sub.packageId
+         LEFT JOIN groups grp ON grp.id = sub.groupId
+         ${whereSql}
+         ORDER BY sub.createdAt DESC, sub.id DESC`
+      )
+      .all(...params) as Subscription[];
+  }
+
+  listStudentsWithSubscriptions() {
+    const students = this.db
+      .prepare('SELECT * FROM students ORDER BY id DESC')
+      .all() as Array<{
+      id: number;
+      fullName: string;
+      parentPhone: string;
+      level: Level;
+      createdAt: string;
+    }>;
+    const allCards = this.db
+      .prepare('SELECT barcode, studentId FROM cards')
+      .all() as Array<{ barcode: string; studentId: number }>;
+    const cardsByStudent = new Map<number, string[]>();
+    for (const c of allCards) {
+      const arr = cardsByStudent.get(c.studentId) ?? [];
+      arr.push(c.barcode);
+      cardsByStudent.set(c.studentId, arr);
+    }
+
+    const allSubs = this.getEnrichedSubscriptions();
+    const subsByStudent = new Map<number, Subscription[]>();
+    for (const s of allSubs) {
+      const arr = subsByStudent.get(s.studentId) ?? [];
+      arr.push(s);
+      subsByStudent.set(s.studentId, arr);
+    }
+
+    return students.map((st) => ({
+      ...st,
+      cards: cardsByStudent.get(st.id) ?? [],
+      subscriptions: subsByStudent.get(st.id) ?? [],
+    }));
+  }
+
+  getStudentProfile(studentId: number) {
+    const row = this.db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
+      | { id: number; fullName: string; parentPhone: string; level: Level; createdAt: string }
+      | undefined;
+    if (!row) return null;
+    const student = this.hydrateStudent(row);
+    const subscriptions = this.getEnrichedSubscriptions('WHERE sub.studentId = ?', [studentId]);
+    const payments = this.db
+      .prepare(
+        `SELECT p.*, subj.name as subjectName
+         FROM payments p
+         JOIN subscriptions sub ON sub.id = p.subscriptionId
+         JOIN subjects subj ON subj.id = sub.subjectId
+         WHERE p.studentId = ?
+         ORDER BY p.paidAt DESC, p.id DESC`
+      )
+      .all(studentId) as PaymentRecord[];
+    const attendances = this.db
+      .prepare(
+        `SELECT a.*, subj.name as subjectName, t.name as teacherName
+         FROM attendances a
+         JOIN subjects subj ON subj.id = a.subjectId
+         JOIN teachers t ON t.id = a.teacherId
+         WHERE a.studentId = ?
+         ORDER BY a.attendedAt DESC, a.id DESC`
+      )
+      .all(studentId) as AttendanceRecord[];
+
+    const totalPaid = payments.reduce((acc, p) => acc + p.amount, 0);
+    const totalCredit = subscriptions.reduce(
+      (acc, s) => acc + calculateCredit(s.price, s.paidAmount),
+      0
+    );
+
+    return {
+      student,
+      subscriptions,
+      payments,
+      attendances,
+      stats: {
+        attendedCount: attendances.length,
+        totalPaid,
+        totalCredit,
+      },
+    };
+  }
+
+  findStudentByBarcode(barcode: string): Student | null {
+    const clean = barcode.trim();
+    const card = this.db
+      .prepare('SELECT studentId FROM cards WHERE barcode = ?')
+      .get(clean) as { studentId: number } | undefined;
+    if (!card) return null;
+    const st = this.db.prepare('SELECT * FROM students WHERE id = ?').get(card.studentId) as
+      | { id: number; fullName: string; parentPhone: string; level: Level; createdAt: string }
+      | undefined;
+    return st ? this.hydrateStudent(st) : null;
+  }
+
+  registerEnrollment(input: {
+    mode: 'new' | 'existing';
+    studentId?: number;
+    fullName?: string;
+    parentPhone?: string;
+    level?: string;
+    packageId?: number;
+    groupId?: number | null;
+    paidAmount?: number;
+    barcode?: string;
+  }) {
+    const barcode = (input.barcode ?? '').trim();
+    if (!input.packageId) {
+      throw new Error('اختر الباقة');
+    }
+    if (!barcode) {
+      throw new Error('امسح بطاقة الباركود');
+    }
+
+    if (input.mode === 'new') {
+      const fullName = (input.fullName ?? '').trim();
+      const parentPhone = (input.parentPhone ?? '').trim();
+      const level = (input.level ?? '').trim();
+      if (!fullName) throw new Error('أدخل اسم التلميذ كاملا');
+      if (!isValidAlgerianPhone(parentPhone)) {
+        throw new Error('رقم ولي الأمر إجباري (مثال: 0661234567)');
+      }
+      if (!isValidLevel(level)) throw new Error('اختر المستوى الدراسي');
+    } else if (!input.studentId) {
+      throw new Error('اختر التلميذ المسجل');
+    }
+
+    const tx = this.db.transaction(() => {
+      const pkg = this.db.prepare('SELECT * FROM packages WHERE id = ?').get(input.packageId) as
+        | PackageItem
+        | undefined;
+      if (!pkg) throw new Error('اختر الباقة');
+
+      const paidAmount = Number(input.paidAmount ?? 0);
+      if (!Number.isFinite(paidAmount) || paidAmount < 0 || paidAmount > pkg.price) {
+        throw new Error('المبلغ المدفوع يجب أن يكون بين 0 وسعر الباقة');
+      }
+
+      if (input.groupId) {
+        const grp = this.db
+          .prepare('SELECT id FROM groups WHERE id = ? AND subjectId = ?')
+          .get(input.groupId, pkg.subjectId);
+        if (!grp) throw new Error('القسم المختار لا يتبع هذه المادة');
+      }
+
+      const existingCard = this.db
+        .prepare('SELECT studentId FROM cards WHERE barcode = ?')
+        .get(barcode) as { studentId: number } | undefined;
+
+      let targetStudentId: number | null =
+        input.mode === 'existing' ? input.studentId! : null;
+
+      const existingSubsOnCard = existingCard
+        ? (this.db
+            .prepare('SELECT subjectId, remainingSessions FROM subscriptions WHERE barcode = ?')
+            .all(barcode) as Array<{ subjectId: number; remainingSessions: number }>)
+        : [];
+
+      const check = validateCardAssignment(
+        existingCard ? existingCard.studentId : null,
+        targetStudentId,
+        existingSubsOnCard,
+        pkg.subjectId
+      );
+      if (!check.ok) {
+        throw new Error(check.error);
+      }
+
+      const now = this.nowIso();
+
+      if (input.mode === 'new') {
+        const info = this.db
+          .prepare('INSERT INTO students (fullName, parentPhone, level, createdAt) VALUES (?, ?, ?, ?)')
+          .run(input.fullName!.trim(), input.parentPhone!.trim(), input.level!.trim(), now);
+        targetStudentId = Number(info.lastInsertRowid);
+      } else {
+        const exists = this.db
+          .prepare('SELECT id FROM students WHERE id = ?')
+          .get(targetStudentId);
+        if (!exists) throw new Error('التلميذ غير موجود');
+      }
+
+      if (!existingCard) {
+        this.db
+          .prepare('INSERT INTO cards (barcode, studentId, createdAt) VALUES (?, ?, ?)')
+          .run(barcode, targetStudentId!, now);
+      }
+
+      const subInfo = this.db
+        .prepare(
+          `INSERT INTO subscriptions
+           (studentId, subjectId, packageId, groupId, barcode, totalSessions, remainingSessions, price, paidAmount, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          targetStudentId!,
+          pkg.subjectId,
+          pkg.id,
+          input.groupId || null,
+          barcode,
+          pkg.sessionsCount,
+          pkg.sessionsCount,
+          pkg.price,
+          paidAmount,
+          now
+        );
+      const subscriptionId = Number(subInfo.lastInsertRowid);
+
+      if (paidAmount > 0) {
+        this.db
+          .prepare(
+            'INSERT INTO payments (subscriptionId, studentId, amount, paidAt, type) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run(subscriptionId, targetStudentId!, paidAmount, now, 'registration');
+      }
+
+      // Advance barcode counter if it's a 200... EAN-13 card
+      const extracted = extractCounterFrom200Barcode(barcode);
+      if (extracted > 0) {
+        const cur = Number(
+          (
+            this.db.prepare("SELECT value FROM app_meta WHERE key = 'barcodeCounter'").get() as {
+              value: string;
+            }
+          )?.value || '0'
+        );
+        if (extracted > cur) {
+          this.db
+            .prepare("INSERT INTO app_meta (key, value) VALUES ('barcodeCounter', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .run(String(extracted));
+        }
+      }
+
+      return { studentId: targetStudentId!, subscriptionId };
+    });
+
+    return tx();
+  }
+
+  // ================= ATTENDANCE SCANNER =================
+
+  scanAttendance(input: {
+    barcode?: string;
+    studentId?: number;
+    subscriptionId?: number;
+    clientMutationId?: string;
+  }): ScanOutcome {
+    const tx = this.db.transaction((): ScanOutcome => {
+      if (input.clientMutationId) {
+        const prev = this.db
+          .prepare('SELECT resultJson FROM processed_mutations WHERE clientMutationId = ?')
+          .get(input.clientMutationId) as { resultJson: string } | undefined;
+        if (prev) {
+          return JSON.parse(prev.resultJson) as ScanOutcome;
+        }
+      }
+
+      let studentRow:
+        | { id: number; fullName: string; parentPhone: string; level: Level; createdAt: string }
+        | undefined;
+      let subsPool: Subscription[] = [];
+
+      if (input.subscriptionId) {
+        const subList = this.getEnrichedSubscriptions('WHERE sub.id = ?', [input.subscriptionId]);
+        if (subList.length === 0) {
+          return { status: 'not_enrolled' };
+        }
+        studentRow = this.db
+          .prepare('SELECT * FROM students WHERE id = ?')
+          .get(subList[0].studentId) as typeof studentRow;
+        subsPool = subList;
+      } else if (input.barcode) {
+        const cleanBarcode = input.barcode.trim();
+        const card = this.db
+          .prepare('SELECT studentId FROM cards WHERE barcode = ?')
+          .get(cleanBarcode) as { studentId: number } | undefined;
+        if (!card) {
+          return { status: 'unknown_card' };
+        }
+        studentRow = this.db
+          .prepare('SELECT * FROM students WHERE id = ?')
+          .get(card.studentId) as typeof studentRow;
+        subsPool = this.getEnrichedSubscriptions('WHERE sub.barcode = ?', [cleanBarcode]);
+      } else if (input.studentId) {
+        studentRow = this.db
+          .prepare('SELECT * FROM students WHERE id = ?')
+          .get(input.studentId) as typeof studentRow;
+        if (!studentRow) {
+          return { status: 'not_enrolled' };
+        }
+        subsPool = this.getEnrichedSubscriptions('WHERE sub.studentId = ?', [input.studentId]);
+      } else {
+        return { status: 'unknown_card' };
+      }
+
+      if (!studentRow) {
+        return { status: 'unknown_card' };
+      }
+      const student = this.hydrateStudent(studentRow);
+
+      if (subsPool.length === 0) {
+        return { status: 'not_enrolled', student };
+      }
+
+      const groups = this.listGroups();
+      const groupsMap = new Map<number, GroupItem>(groups.map((g) => [g.id, g]));
+
+      let chosenSub: Subscription | null = null;
+      if (input.subscriptionId) {
+        if (subsPool[0].remainingSessions <= 0) {
+          return { status: 'depleted', student, subscriptions: subsPool };
+        }
+        chosenSub = subsPool[0];
+      } else {
+        const decision = resolveSubscriptionForScan(subsPool, groupsMap, new Date());
+        if (decision.kind === 'none') {
+          return { status: 'not_enrolled', student };
+        }
+        if (decision.kind === 'depleted') {
+          return { status: 'depleted', student, subscriptions: decision.subscriptions };
+        }
+        if (decision.kind === 'choose') {
+          return { status: 'choose_subject', student, options: decision.options };
+        }
+        chosenSub = decision.subscription;
+      }
+
+      // Deduct session + create attendance + create WhatsApp message atomically
+      const now = this.nowIso();
+      const subject = this.db
+        .prepare(
+          `SELECT s.*, t.percentage as teacherPercentage, t.name as teacherName
+           FROM subjects s JOIN teachers t ON t.id = s.teacherId
+           WHERE s.id = ?`
+        )
+        .get(chosenSub.subjectId) as Subject & { teacherPercentage: number; teacherName: string };
+
+      const newRemaining = chosenSub.remainingSessions - 1;
+      this.db
+        .prepare('UPDATE subscriptions SET remainingSessions = ? WHERE id = ?')
+        .run(newRemaining, chosenSub.id);
+
+      const sessionValue = calculateSessionValue(chosenSub.price, chosenSub.totalSessions);
+      const attInfo = this.db
+        .prepare(
+          `INSERT INTO attendances
+           (studentId, subscriptionId, subjectId, teacherId, attendedAt, sessionValue, teacherPercentage, teacherPayoutId)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+        )
+        .run(
+          student.id,
+          chosenSub.id,
+          chosenSub.subjectId,
+          subject.teacherId,
+          now,
+          sessionValue,
+          subject.teacherPercentage
+        );
+      const attendanceId = Number(attInfo.lastInsertRowid);
+
+      // Total credit across student's subscriptions
+      const studentSubs = this.db
+        .prepare('SELECT price, paidAmount FROM subscriptions WHERE studentId = ?')
+        .all(student.id) as Array<{ price: number; paidAmount: number }>;
+      const totalStudentCredit = studentSubs.reduce(
+        (acc, s) => acc + calculateCredit(s.price, s.paidAmount),
+        0
+      );
+
+      const msgBody = buildAttendanceMessageText({
+        studentName: student.fullName,
+        subjectName: subject.name,
+        attendedAt: now,
+        remainingSessions: newRemaining,
+        totalSessions: chosenSub.totalSessions,
+        creditRemaining: totalStudentCredit,
+      });
+
+      const msgInfo = this.db
+        .prepare(
+          `INSERT INTO message_queue
+           (attendanceId, studentId, studentName, parentPhone, body, status, createdAt)
+           VALUES (?, ?, ?, ?, ?, 'pending', ?)`
+        )
+        .run(attendanceId, student.id, student.fullName, student.parentPhone, msgBody, now);
+
+      const updatedSub: Subscription = {
+        ...chosenSub,
+        remainingSessions: newRemaining,
+      };
+      const attendance: AttendanceRecord = {
+        id: attendanceId,
+        studentId: student.id,
+        subscriptionId: chosenSub.id,
+        subjectId: chosenSub.subjectId,
+        teacherId: subject.teacherId,
+        attendedAt: now,
+        sessionValue,
+        teacherPercentage: subject.teacherPercentage,
+        teacherPayoutId: null,
+        studentName: student.fullName,
+        subjectName: subject.name,
+        teacherName: subject.teacherName,
+      };
+      const message: MessageQueueItem = {
+        id: Number(msgInfo.lastInsertRowid),
+        attendanceId,
+        studentId: student.id,
+        studentName: student.fullName,
+        parentPhone: student.parentPhone,
+        body: msgBody,
+        status: 'pending',
+        createdAt: now,
+      };
+
+      const outcome: ScanOutcome = {
+        status: 'success',
+        student,
+        subscription: updatedSub,
+        attendance,
+        creditRemaining: totalStudentCredit,
+        message,
+      };
+
+      if (input.clientMutationId) {
+        this.db
+          .prepare(
+            'INSERT INTO processed_mutations (clientMutationId, resultJson, createdAt) VALUES (?, ?, ?)'
+          )
+          .run(input.clientMutationId, JSON.stringify(outcome), now);
+      }
+
+      return outcome;
+    });
+
+    return tx();
+  }
+
+  renewSubscription(input: {
+    oldSubscriptionId: number;
+    packageId: number;
+    paidAmount: number;
+  }): Subscription {
+    const tx = this.db.transaction(() => {
+      const oldSub = this.db
+        .prepare('SELECT * FROM subscriptions WHERE id = ?')
+        .get(input.oldSubscriptionId) as Subscription | undefined;
+      if (!oldSub) throw new Error('الاشتراك غير موجود');
+
+      const allSameSubject = this.db
+        .prepare(
+          'SELECT remainingSessions FROM subscriptions WHERE studentId = ? AND subjectId = ?'
+        )
+        .all(oldSub.studentId, oldSub.subjectId) as Array<{ remainingSessions: number }>;
+
+      if (!canRenewSubscription(allSameSubject)) {
+        throw new Error('لا يمكن تجديد الاشتراك قبل نفاد الحصص المتبقية');
+      }
+
+      const pkg = this.db.prepare('SELECT * FROM packages WHERE id = ?').get(input.packageId) as
+        | PackageItem
+        | undefined;
+      if (!pkg || pkg.subjectId !== oldSub.subjectId) {
+        throw new Error('اختر باقة تابعة لنفس المادة');
+      }
+
+      const paidAmount = Number(input.paidAmount ?? 0);
+      if (!Number.isFinite(paidAmount) || paidAmount < 0 || paidAmount > pkg.price) {
+        throw new Error('المبلغ المدفوع غير صالح');
+      }
+
+      const now = this.nowIso();
+      const info = this.db
+        .prepare(
+          `INSERT INTO subscriptions
+           (studentId, subjectId, packageId, groupId, barcode, totalSessions, remainingSessions, price, paidAmount, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          oldSub.studentId,
+          oldSub.subjectId,
+          pkg.id,
+          oldSub.groupId,
+          oldSub.barcode,
+          pkg.sessionsCount,
+          pkg.sessionsCount,
+          pkg.price,
+          paidAmount,
+          now
+        );
+      const newSubId = Number(info.lastInsertRowid);
+
+      if (paidAmount > 0) {
+        this.db
+          .prepare(
+            'INSERT INTO payments (subscriptionId, studentId, amount, paidAt, type) VALUES (?, ?, ?, ?, ?)'
+          )
+          .run(newSubId, oldSub.studentId, paidAmount, now, 'renewal');
+      }
+
+      return this.getEnrichedSubscriptions('WHERE sub.id = ?', [newSubId])[0];
+    });
+
+    return tx();
+  }
+
+  // ================= CREDITS & SETTLEMENTS =================
+
+  listCredits() {
+    const rows = this.db
+      .prepare(
+        `SELECT sub.id as subscriptionId,
+                sub.studentId,
+                st.fullName as studentName,
+                st.parentPhone,
+                subj.name as subjectName,
+                sub.price,
+                sub.paidAmount,
+                (sub.price - sub.paidAmount) as credit
+         FROM subscriptions sub
+         JOIN students st ON st.id = sub.studentId
+         JOIN subjects subj ON subj.id = sub.subjectId
+         WHERE (sub.price - sub.paidAmount) > 0.01
+         ORDER BY credit DESC, sub.id DESC`
+      )
+      .all() as Array<{
+      subscriptionId: number;
+      studentId: number;
+      studentName: string;
+      parentPhone: string;
+      subjectName: string;
+      price: number;
+      paidAmount: number;
+      credit: number;
+    }>;
+
+    const recentSettlements = this.db
+      .prepare(
+        `SELECT p.id, p.subscriptionId, p.studentId, p.amount, p.paidAt, p.type,
+                st.fullName as studentName, subj.name as subjectName
+         FROM payments p
+         JOIN students st ON st.id = p.studentId
+         JOIN subscriptions sub ON sub.id = p.subscriptionId
+         JOIN subjects subj ON subj.id = sub.subjectId
+         WHERE p.type = 'credit_settlement'
+         ORDER BY p.paidAt DESC, p.id DESC
+         LIMIT 15`
+      )
+      .all() as PaymentRecord[];
+
+    return {
+      debts: rows,
+      totalCount: rows.length,
+      totalAmount: rows.reduce((acc, r) => acc + r.credit, 0),
+      recentSettlements,
+    };
+  }
+
+  settleCredit(subscriptionId: number, amount: number): PaymentRecord {
+    const tx = this.db.transaction(() => {
+      const sub = this.db
+        .prepare('SELECT * FROM subscriptions WHERE id = ?')
+        .get(subscriptionId) as Subscription | undefined;
+      if (!sub) throw new Error('الاشتراك غير موجود');
+
+      const credit = calculateCredit(sub.price, sub.paidAmount);
+      if (credit <= 0) throw new Error('لا يوجد دين على هذا الاشتراك');
+      if (!Number.isFinite(amount) || amount <= 0 || amount > credit + 0.01) {
+        throw new Error(`المبلغ يجب أن يكون بين 1 و ${credit} دج`);
+      }
+
+      const applied = Math.min(amount, credit);
+      const now = this.nowIso();
+      this.db
+        .prepare('UPDATE subscriptions SET paidAmount = paidAmount + ? WHERE id = ?')
+        .run(applied, subscriptionId);
+
+      const info = this.db
+        .prepare(
+          "INSERT INTO payments (subscriptionId, studentId, amount, paidAt, type) VALUES (?, ?, ?, ?, 'credit_settlement')"
+        )
+        .run(subscriptionId, sub.studentId, applied, now);
+
+      return {
+        id: Number(info.lastInsertRowid),
+        subscriptionId,
+        studentId: sub.studentId,
+        amount: applied,
+        paidAt: now,
+        type: 'credit_settlement' as const,
+      };
+    });
+
+    return tx();
+  }
+
+  undoCreditSettlement(paymentId: number): void {
+    const tx = this.db.transaction(() => {
+      const payment = this.db
+        .prepare('SELECT * FROM payments WHERE id = ?')
+        .get(paymentId) as PaymentRecord | undefined;
+      if (!payment || payment.type !== 'credit_settlement') {
+        throw new Error('التسوية غير موجودة');
+      }
+      this.db
+        .prepare('UPDATE subscriptions SET paidAmount = MAX(0, paidAmount - ?) WHERE id = ?')
+        .run(payment.amount, payment.subscriptionId);
+      this.db.prepare('DELETE FROM payments WHERE id = ?').run(paymentId);
+    });
+
+    tx();
+  }
+
+  // ================= TEACHERS & PAYOUTS =================
+
+  getTeachersOverview() {
+    const teachers = this.listTeachers();
+    const subjects = this.listSubjects();
+    const todayDow = new Date().getDay();
+    const todayGroups = this.db
+      .prepare(
+        `SELECT g.*, s.name as subjectName, s.level as subjectLevel, t.name as teacherName, t.id as teacherId
+         FROM groups g
+         JOIN subjects s ON s.id = g.subjectId
+         JOIN teachers t ON t.id = s.teacherId
+         WHERE g.dayOfWeek = ?
+         ORDER BY g.timeHHMM ASC`
+      )
+      .all(todayDow) as Array<
+      GroupItem & { subjectName: string; subjectLevel: Level; teacherName: string; teacherId: number }
+    >;
+
+    const unpaidStats = this.db
+      .prepare(
+        `SELECT teacherId,
+                COUNT(*) as unpaidSessions,
+                COALESCE(SUM(sessionValue * teacherPercentage / 100.0), 0) as unpaidAmount
+         FROM attendances
+         WHERE teacherPayoutId IS NULL
+         GROUP BY teacherId`
+      )
+      .all() as Array<{ teacherId: number; unpaidSessions: number; unpaidAmount: number }>;
+
+    const unpaidMap = new Map(unpaidStats.map((u) => [u.teacherId, u]));
+
+    return {
+      todayGroups,
+      teachers: teachers.map((t) => ({
+        ...t,
+        subjects: subjects.filter((s) => s.teacherId === t.id),
+        unpaidSessions: unpaidMap.get(t.id)?.unpaidSessions ?? 0,
+        unpaidAmount: Math.round((unpaidMap.get(t.id)?.unpaidAmount ?? 0) * 100) / 100,
+      })),
+    };
+  }
+
+  getTeacherProfile(teacherId: number, includePayouts: boolean) {
+    const teacher = this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(teacherId) as
+      | Teacher
+      | undefined;
+    if (!teacher) return null;
+
+    const subjects = this.listSubjects().filter((s) => s.teacherId === teacherId);
+    const subjectIds = subjects.map((s) => s.id);
+    const groups = subjectIds.length
+      ? (this.db
+          .prepare(
+            `SELECT g.*, s.name as subjectName, s.level as subjectLevel
+             FROM groups g JOIN subjects s ON s.id = g.subjectId
+             WHERE g.subjectId IN (${subjectIds.map(() => '?').join(',')})
+             ORDER BY g.dayOfWeek ASC, g.timeHHMM ASC`
+          )
+          .all(...subjectIds) as Array<GroupItem & { subjectName: string; subjectLevel: Level }>)
+      : [];
+
+    const attendances = this.db
+      .prepare(
+        `SELECT a.*, sub.groupId
+         FROM attendances a
+         JOIN subscriptions sub ON sub.id = a.subscriptionId
+         WHERE a.teacherId = ?
+         ORDER BY a.attendedAt DESC`
+      )
+      .all(teacherId) as Array<AttendanceRecord & { groupId: number | null }>;
+
+    let unpaidAmount = 0;
+    let paidAmount = 0;
+    const monthlyMap = new Map<
+      string,
+      {
+        month: string;
+        sessionsCount: number;
+        totalShare: number;
+        unpaidSessions: number;
+        unpaidShare: number;
+        isFullyPaid: boolean;
+      }
+    >();
+
+    for (const a of attendances) {
+      const share = calculateTeacherShare(a.sessionValue, a.teacherPercentage);
+      if (a.teacherPayoutId === null) unpaidAmount += share;
+      else paidAmount += share;
+
+      const month = a.attendedAt.slice(0, 7);
+      const entry = monthlyMap.get(month) ?? {
+        month,
+        sessionsCount: 0,
+        totalShare: 0,
+        unpaidSessions: 0,
+        unpaidShare: 0,
+        isFullyPaid: true,
+      };
+      entry.sessionsCount += 1;
+      entry.totalShare = Math.round((entry.totalShare + share) * 100) / 100;
+      if (a.teacherPayoutId === null) {
+        entry.unpaidSessions += 1;
+        entry.unpaidShare = Math.round((entry.unpaidShare + share) * 100) / 100;
+        entry.isFullyPaid = false;
+      }
+      monthlyMap.set(month, entry);
+    }
+
+    const students = subjectIds.length
+      ? (this.db
+          .prepare(
+            `SELECT sub.id as subscriptionId,
+                    sub.studentId,
+                    st.fullName as studentName,
+                    st.parentPhone,
+                    st.level,
+                    sub.subjectId,
+                    subj.name as subjectName,
+                    sub.groupId,
+                    grp.name as groupName,
+                    sub.remainingSessions,
+                    sub.totalSessions
+             FROM subscriptions sub
+             JOIN students st ON st.id = sub.studentId
+             JOIN subjects subj ON subj.id = sub.subjectId
+             LEFT JOIN groups grp ON grp.id = sub.groupId
+             WHERE sub.subjectId IN (${subjectIds.map(() => '?').join(',')})
+               AND sub.remainingSessions > 0
+             ORDER BY st.fullName ASC`
+          )
+          .all(...subjectIds) as Array<{
+          subscriptionId: number;
+          studentId: number;
+          studentName: string;
+          parentPhone: string;
+          level: Level;
+          subjectId: number;
+          subjectName: string;
+          groupId: number | null;
+          groupName: string | null;
+          remainingSessions: number;
+          totalSessions: number;
+        }>)
+      : [];
+
+    const payouts = includePayouts
+      ? (this.db
+          .prepare(
+            'SELECT * FROM teacher_payouts WHERE teacherId = ? ORDER BY createdAt DESC, id DESC'
+          )
+          .all(teacherId) as TeacherPayout[])
+      : [];
+
+    return {
+      teacher,
+      subjects,
+      groups,
+      stats: {
+        completedSessions: attendances.length,
+        unpaidAmount: Math.round(unpaidAmount * 100) / 100,
+        paidAmount: Math.round(paidAmount * 100) / 100,
+      },
+      monthlyIncome: Array.from(monthlyMap.values()).sort((a, b) =>
+        b.month.localeCompare(a.month)
+      ),
+      students,
+      payouts,
+    };
+  }
+
+  payTeacher(teacherId: number, monthYYYYMM?: string): TeacherPayout {
+    const tx = this.db.transaction(() => {
+      const teacher = this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(teacherId) as
+        | Teacher
+        | undefined;
+      if (!teacher) throw new Error('الأستاذ غير موجود');
+
+      const allUnpaid = this.db
+        .prepare('SELECT * FROM attendances WHERE teacherId = ? AND teacherPayoutId IS NULL')
+        .all(teacherId) as AttendanceRecord[];
+
+      const targetAttendances = monthYYYYMM
+        ? filterUnpaidAttendancesForMonth(allUnpaid, teacherId, monthYYYYMM)
+        : allUnpaid;
+
+      if (targetAttendances.length === 0) {
+        throw new Error('لا توجد حصص غير مدفوعة للتسوية');
+      }
+
+      const amount =
+        Math.round(
+          targetAttendances.reduce(
+            (acc, a) => acc + calculateTeacherShare(a.sessionValue, a.teacherPercentage),
+            0
+          ) * 100
+        ) / 100;
+
+      const labelMonth = monthYYYYMM || this.nowIso().slice(0, 7);
+      const now = this.nowIso();
+
+      const info = this.db
+        .prepare(
+          'INSERT INTO teacher_payouts (teacherId, amount, sessionsCount, month, createdAt) VALUES (?, ?, ?, ?, ?)'
+        )
+        .run(teacherId, amount, targetAttendances.length, labelMonth, now);
+      const payoutId = Number(info.lastInsertRowid);
+
+      const updateStmt = this.db.prepare(
+        'UPDATE attendances SET teacherPayoutId = ? WHERE id = ?'
+      );
+      for (const att of targetAttendances) {
+        updateStmt.run(payoutId, att.id);
+      }
+
+      return {
+        id: payoutId,
+        teacherId,
+        teacherName: teacher.name,
+        amount,
+        sessionsCount: targetAttendances.length,
+        month: labelMonth,
+        createdAt: now,
+      };
+    });
+
+    return tx();
+  }
+
+  // ================= DASHBOARD, MESSAGES, REVENUE, ADMIN =================
+
+  getDashboardSummary(includeFinanceMetrics: boolean) {
+    const today = this.todayPrefix();
+    const studentCount = (
+      this.db.prepare('SELECT COUNT(*) as cnt FROM students').get() as { cnt: number }
+    ).cnt;
+    const todayAttendanceCount = (
+      this.db
+        .prepare('SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ?')
+        .get(today) as { cnt: number }
+    ).cnt;
+    const totalCredit = (
+      this.db
+        .prepare('SELECT COALESCE(SUM(MAX(0, price - paidAmount)), 0) as total FROM subscriptions')
+        .get() as { total: number }
+    ).total;
+    const expiredSubscriptionsCount = (
+      this.db
+        .prepare('SELECT COUNT(*) as cnt FROM subscriptions WHERE remainingSessions = 0')
+        .get() as { cnt: number }
+    ).cnt;
+
+    const recentAttendances = this.db
+      .prepare(
+        `SELECT a.*, st.fullName as studentName, subj.name as subjectName, t.name as teacherName
+         FROM attendances a
+         JOIN students st ON st.id = a.studentId
+         JOIN subjects subj ON subj.id = a.subjectId
+         JOIN teachers t ON t.id = a.teacherId
+         ORDER BY a.attendedAt DESC, a.id DESC
+         LIMIT 8`
+      )
+      .all() as AttendanceRecord[];
+
+    const pendingMessagesCount = (
+      this.db
+        .prepare("SELECT COUNT(*) as cnt FROM message_queue WHERE status = 'pending'")
+        .get() as { cnt: number }
+    ).cnt;
+
+    let finance = null;
+    if (includeFinanceMetrics) {
+      const attAgg = this.db
+        .prepare(
+          `SELECT COALESCE(SUM(sessionValue), 0) as sessionsRevenue,
+                  COALESCE(SUM(sessionValue * teacherPercentage / 100.0), 0) as teacherShares,
+                  COALESCE(SUM(CASE WHEN teacherPayoutId IS NULL THEN sessionValue * teacherPercentage / 100.0 ELSE 0 END), 0) as unpaidTeacherShares
+           FROM attendances`
+        )
+        .get() as { sessionsRevenue: number; teacherShares: number; unpaidTeacherShares: number };
+
+      const cashCollected = (
+        this.db.prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments').get() as {
+          total: number;
+        }
+      ).total;
+
+      finance = {
+        sessionsRevenue: Math.round(attAgg.sessionsRevenue * 100) / 100,
+        cashCollected: Math.round(cashCollected * 100) / 100,
+        teacherShares: Math.round(attAgg.teacherShares * 100) / 100,
+        unpaidTeacherShares: Math.round(attAgg.unpaidTeacherShares * 100) / 100,
+        schoolProfit: Math.round((attAgg.sessionsRevenue - attAgg.teacherShares) * 100) / 100,
+      };
+    }
+
+    return {
+      studentCount,
+      todayAttendanceCount,
+      totalCredit: Math.round(totalCredit * 100) / 100,
+      expiredSubscriptionsCount,
+      recentAttendances,
+      pendingMessagesCount,
+      finance,
+    };
+  }
+
+  listMessages(statusFilter?: MessageStatus): MessageQueueItem[] {
+    if (statusFilter) {
+      return this.db
+        .prepare('SELECT * FROM message_queue WHERE status = ? ORDER BY createdAt DESC, id DESC LIMIT 150')
+        .all(statusFilter) as MessageQueueItem[];
+    }
+    return this.db
+      .prepare('SELECT * FROM message_queue ORDER BY createdAt DESC, id DESC LIMIT 150')
+      .all() as MessageQueueItem[];
+  }
+
+  updateMessageStatus(id: number, status: MessageStatus): void {
+    this.db.prepare('UPDATE message_queue SET status = ? WHERE id = ?').run(status, id);
+  }
+
+  getMessageById(id: number): MessageQueueItem | null {
+    const row = this.db
+      .prepare('SELECT * FROM message_queue WHERE id = ?')
+      .get(id) as MessageQueueItem | undefined;
+    return row ?? null;
+  }
+
+  getOldestPendingMessage(): MessageQueueItem | null {
+    const row = this.db
+      .prepare("SELECT * FROM message_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1")
+      .get() as MessageQueueItem | undefined;
+    return row ?? null;
+  }
+
+  queueBulkMessages(
+    items: Array<{ studentId: number; studentName: string; parentPhone: string; body: string }>
+  ): number {
+    if (items.length === 0) return 0;
+    const now = this.nowIso();
+    const tx = this.db.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO message_queue (attendanceId, studentId, studentName, parentPhone, body, status, createdAt)
+         VALUES (NULL, ?, ?, ?, ?, 'pending', ?)`
+      );
+      for (const item of items) {
+        stmt.run(item.studentId, item.studentName, item.parentPhone, item.body, now);
+      }
+      return items.length;
+    });
+    return tx();
+  }
+
+  getDailyRevenue(dateYYYYMMDD: string) {
+    const payments = this.db
+      .prepare(
+        `SELECT p.*, st.fullName as studentName, subj.name as subjectName
+         FROM payments p
+         JOIN students st ON st.id = p.studentId
+         JOIN subscriptions sub ON sub.id = p.subscriptionId
+         JOIN subjects subj ON subj.id = sub.subjectId
+         WHERE substr(p.paidAt, 1, 10) = ?
+         ORDER BY p.paidAt DESC, p.id DESC`
+      )
+      .all(dateYYYYMMDD) as PaymentRecord[];
+
+    const attAgg = this.db
+      .prepare(
+        `SELECT COUNT(*) as sessionsCount,
+                COALESCE(SUM(sessionValue), 0) as sessionsValue,
+                COALESCE(SUM(sessionValue * (1.0 - teacherPercentage / 100.0)), 0) as schoolShare
+         FROM attendances
+         WHERE substr(attendedAt, 1, 10) = ?`
+      )
+      .get(dateYYYYMMDD) as { sessionsCount: number; sessionsValue: number; schoolShare: number };
+
+    const cashReceived = payments.reduce((acc, p) => acc + p.amount, 0);
+
+    // Last 7 days relative to today
+    const last7Days: Array<{ date: string; cashReceived: number; sessionsCount: number }> = [];
+    const base = new Date();
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(base);
+      d.setDate(base.getDate() - i);
+      const dayStr = this.todayPrefix(d);
+      const dayPay = (
+        this.db
+          .prepare('SELECT COALESCE(SUM(amount), 0) as total FROM payments WHERE substr(paidAt, 1, 10) = ?')
+          .get(dayStr) as { total: number }
+      ).total;
+      const dayAtt = (
+        this.db
+          .prepare('SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ?')
+          .get(dayStr) as { cnt: number }
+      ).cnt;
+      last7Days.push({ date: dayStr, cashReceived: dayPay, sessionsCount: dayAtt });
+    }
+
+    return {
+      date: dateYYYYMMDD,
+      cashReceived: Math.round(cashReceived * 100) / 100,
+      sessionsCount: attAgg.sessionsCount,
+      sessionsValue: Math.round(attAgg.sessionsValue * 100) / 100,
+      schoolShare: Math.round(attAgg.schoolShare * 100) / 100,
+      payments,
+      last7Days,
+    };
+  }
+
+  getAdminFinanceOverview() {
+    const summary = this.getDashboardSummary(true);
+    const unpaidTeachers = this.db
+      .prepare(
+        `SELECT t.id as teacherId,
+                t.name as teacherName,
+                t.percentage,
+                COUNT(a.id) as unpaidSessions,
+                COALESCE(SUM(a.sessionValue * a.teacherPercentage / 100.0), 0) as unpaidAmount
+         FROM teachers t
+         JOIN attendances a ON a.teacherId = t.id AND a.teacherPayoutId IS NULL
+         GROUP BY t.id
+         HAVING unpaidSessions > 0
+         ORDER BY unpaidAmount DESC`
+      )
+      .all() as Array<{
+      teacherId: number;
+      teacherName: string;
+      percentage: number;
+      unpaidSessions: number;
+      unpaidAmount: number;
+    }>;
+
+    const autoBackupDirRow = this.db
+      .prepare("SELECT value FROM app_meta WHERE key = 'autoBackupDir'")
+      .get() as { value: string } | undefined;
+
+    return {
+      finance: summary.finance!,
+      unpaidTeachers: unpaidTeachers.map((u) => ({
+        ...u,
+        unpaidAmount: Math.round(u.unpaidAmount * 100) / 100,
+      })),
+      pairingCode: this.getPairingCode(),
+      devices: this.listPairedDevices(),
+      autoBackupDir: autoBackupDirRow?.value ?? '',
+    };
+  }
+
+  setAutoBackupDir(dirPath: string): void {
+    this.db
+      .prepare(
+        "INSERT INTO app_meta (key, value) VALUES ('autoBackupDir', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      )
+      .run(dirPath.trim());
+  }
+
+  // ================= BACKUP EXPORT & ATOMIC IMPORT =================
+
+  exportBackupJson() {
+    const tables = {
+      app_meta: this.db.prepare('SELECT * FROM app_meta').all(),
+      users: this.db.prepare('SELECT * FROM users').all(),
+      paired_devices: this.db.prepare('SELECT * FROM paired_devices').all(),
+      teachers: this.db.prepare('SELECT * FROM teachers').all(),
+      subjects: this.db.prepare('SELECT * FROM subjects').all(),
+      packages: this.db.prepare('SELECT * FROM packages').all(),
+      groups: this.db.prepare('SELECT * FROM groups').all(),
+      students: this.db.prepare('SELECT * FROM students').all(),
+      cards: this.db.prepare('SELECT * FROM cards').all(),
+      subscriptions: this.db.prepare('SELECT * FROM subscriptions').all(),
+      teacher_payouts: this.db.prepare('SELECT * FROM teacher_payouts').all(),
+      attendances: this.db.prepare('SELECT * FROM attendances').all(),
+      payments: this.db.prepare('SELECT * FROM payments').all(),
+      message_queue: this.db.prepare('SELECT * FROM message_queue').all(),
+    };
+    return {
+      schemaVersion: 1,
+      school: 'ECOLE EDIFICE LAKHDARIA',
+      exportedAt: this.nowIso(),
+      tables,
+    };
+  }
+
+  importBackupJson(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') {
+      throw new Error('ملف النسخة الاحتياطية غير صالح');
+    }
+    const data = raw as { schemaVersion?: number; tables?: Record<string, unknown[]> };
+    if (data.schemaVersion !== 1 || !data.tables || typeof data.tables !== 'object') {
+      throw new Error('بنية النسخة الاحتياطية غير مطابقة');
+    }
+
+    const requiredKeys = [
+      'app_meta',
+      'users',
+      'teachers',
+      'subjects',
+      'packages',
+      'groups',
+      'students',
+      'cards',
+      'subscriptions',
+      'teacher_payouts',
+      'attendances',
+      'payments',
+      'message_queue',
+    ];
+    for (const k of requiredKeys) {
+      if (!Array.isArray(data.tables[k])) {
+        throw new Error(`الجدول ${k} مفقود أو غير صالح`);
+      }
+    }
+
+    const users = data.tables.users as Array<{ id: number; name: string; role: string; pinHash: string; pinSalt: string; createdAt: string }>;
+    if (!users.some((u) => u.role === 'director')) {
+      throw new Error('يجب أن تحتوي النسخة الاحتياطية على حساب مدير واحد على الأقل');
+    }
+
+    // Referential integrity pre-checks
+    const teacherIds = new Set((data.tables.teachers as Array<{ id: number }>).map((t) => t.id));
+    const subjectIds = new Set((data.tables.subjects as Array<{ id: number }>).map((s) => s.id));
+    const packageIds = new Set((data.tables.packages as Array<{ id: number }>).map((p) => p.id));
+    const studentIds = new Set((data.tables.students as Array<{ id: number }>).map((s) => s.id));
+    const subIds = new Set((data.tables.subscriptions as Array<{ id: number }>).map((s) => s.id));
+
+    for (const s of data.tables.subjects as Array<{ teacherId: number; level: string }>) {
+      if (!teacherIds.has(s.teacherId) || !isValidLevel(s.level)) {
+        throw new Error('خطأ في روابط المواد والأساتذة');
+      }
+    }
+    for (const c of data.tables.cards as Array<{ studentId: number }>) {
+      if (!studentIds.has(c.studentId)) {
+        throw new Error('خطأ في روابط البطاقات والتلاميذ');
+      }
+    }
+    for (const sub of data.tables.subscriptions as Array<{
+      studentId: number;
+      subjectId: number;
+      packageId: number;
+    }>) {
+      if (
+        !studentIds.has(sub.studentId) ||
+        !subjectIds.has(sub.subjectId) ||
+        !packageIds.has(sub.packageId)
+      ) {
+        throw new Error('خطأ في روابط الاشتراكات');
+      }
+    }
+    for (const p of data.tables.payments as Array<{ subscriptionId: number; studentId: number }>) {
+      if (!subIds.has(p.subscriptionId) || !studentIds.has(p.studentId)) {
+        throw new Error('خطأ في روابط المدفوعات');
+      }
+    }
+
+    const tx = this.db.transaction(() => {
+      this.db.pragma('foreign_keys = OFF');
+      const deleteOrder = [
+        'processed_mutations',
+        'message_queue',
+        'payments',
+        'attendances',
+        'teacher_payouts',
+        'subscriptions',
+        'cards',
+        'students',
+        'groups',
+        'packages',
+        'subjects',
+        'teachers',
+        'paired_devices',
+        'users',
+        'app_meta',
+      ];
+      for (const tbl of deleteOrder) {
+        this.db.prepare(`DELETE FROM ${tbl}`).run();
+      }
+
+      const insertRows = (tableName: string, cols: string[], rows: Record<string, unknown>[]) => {
+        if (rows.length === 0) return;
+        const placeholders = cols.map(() => '?').join(', ');
+        const stmt = this.db.prepare(
+          `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${placeholders})`
+        );
+        for (const row of rows) {
+          stmt.run(...cols.map((c) => row[c] ?? null));
+        }
+      };
+
+      insertRows('app_meta', ['key', 'value'], data.tables!.app_meta as Record<string, unknown>[]);
+      insertRows(
+        'users',
+        ['id', 'name', 'role', 'pinHash', 'pinSalt', 'createdAt'],
+        data.tables!.users as Record<string, unknown>[]
+      );
+      if (Array.isArray(data.tables!.paired_devices)) {
+        insertRows(
+          'paired_devices',
+          ['id', 'name', 'ip', 'tokenHash', 'connectedAt', 'lastSeenAt', 'revoked'],
+          data.tables!.paired_devices as Record<string, unknown>[]
+        );
+      }
+      insertRows(
+        'teachers',
+        ['id', 'name', 'percentage', 'createdAt'],
+        data.tables!.teachers as Record<string, unknown>[]
+      );
+      insertRows(
+        'subjects',
+        ['id', 'name', 'level', 'teacherId', 'createdAt'],
+        data.tables!.subjects as Record<string, unknown>[]
+      );
+      insertRows(
+        'packages',
+        ['id', 'subjectId', 'name', 'sessionsCount', 'price', 'createdAt'],
+        data.tables!.packages as Record<string, unknown>[]
+      );
+      insertRows(
+        'groups',
+        ['id', 'subjectId', 'name', 'dayOfWeek', 'timeHHMM', 'createdAt'],
+        data.tables!.groups as Record<string, unknown>[]
+      );
+      insertRows(
+        'students',
+        ['id', 'fullName', 'parentPhone', 'level', 'createdAt'],
+        data.tables!.students as Record<string, unknown>[]
+      );
+      insertRows(
+        'cards',
+        ['barcode', 'studentId', 'createdAt'],
+        data.tables!.cards as Record<string, unknown>[]
+      );
+      insertRows(
+        'subscriptions',
+        [
+          'id',
+          'studentId',
+          'subjectId',
+          'packageId',
+          'groupId',
+          'barcode',
+          'totalSessions',
+          'remainingSessions',
+          'price',
+          'paidAmount',
+          'createdAt',
+        ],
+        data.tables!.subscriptions as Record<string, unknown>[]
+      );
+      insertRows(
+        'teacher_payouts',
+        ['id', 'teacherId', 'amount', 'sessionsCount', 'month', 'createdAt'],
+        data.tables!.teacher_payouts as Record<string, unknown>[]
+      );
+      insertRows(
+        'attendances',
+        [
+          'id',
+          'studentId',
+          'subscriptionId',
+          'subjectId',
+          'teacherId',
+          'attendedAt',
+          'sessionValue',
+          'teacherPercentage',
+          'teacherPayoutId',
+        ],
+        data.tables!.attendances as Record<string, unknown>[]
+      );
+      insertRows(
+        'payments',
+        ['id', 'subscriptionId', 'studentId', 'amount', 'paidAt', 'type'],
+        data.tables!.payments as Record<string, unknown>[]
+      );
+      insertRows(
+        'message_queue',
+        ['id', 'attendanceId', 'studentId', 'studentName', 'parentPhone', 'body', 'status', 'createdAt'],
+        data.tables!.message_queue as Record<string, unknown>[]
+      );
+
+      this.db.pragma('foreign_keys = ON');
+    });
+
+    tx();
+  }
+}

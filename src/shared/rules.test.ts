@@ -1,0 +1,198 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAttendanceMessageText,
+  buildTeacherAbsenceMessageText,
+  buildWhatsAppDesktopUrl,
+  calculateCredit,
+  calculateSessionValue,
+  calculateTeacherShare,
+  canRenewSubscription,
+  clampAutoSendIntervalSec,
+  filterUnpaidAttendancesForMonth,
+  formatAlgerianWhatsAppPhone,
+  formatWhatsAppJid,
+  generateEan13,
+  isValidAlgerianPhone,
+  isValidEan13,
+  resolveSubscriptionForScan,
+  validateCardAssignment,
+} from './rules';
+import { GroupItem, Subscription } from './types';
+
+test('EAN-13 generation starts with 200 and passes check digit validation', () => {
+  const b1 = generateEan13(1);
+  const b2 = generateEan13(42);
+  const b3 = generateEan13(123456);
+  assert.equal(b1.startsWith('200'), true);
+  assert.equal(b1.length, 13);
+  assert.equal(isValidEan13(b1), true);
+  assert.equal(isValidEan13(b2), true);
+  assert.equal(isValidEan13(b3), true);
+  assert.notEqual(b1, b2);
+
+  // Tamper check digit
+  const tampered = b1.slice(0, 12) + ((Number(b1[12]) + 1) % 10);
+  assert.equal(isValidEan13(tampered), false);
+});
+
+test('Algerian phone validation and WhatsApp formatting', () => {
+  assert.equal(isValidAlgerianPhone('0661234567'), true);
+  assert.equal(isValidAlgerianPhone('0551234567'), true);
+  assert.equal(isValidAlgerianPhone('0771234567'), true);
+  assert.equal(isValidAlgerianPhone('0441234567'), false);
+  assert.equal(isValidAlgerianPhone('066123'), false);
+
+  assert.equal(formatAlgerianWhatsAppPhone('0661234567'), '213661234567');
+  assert.equal(formatWhatsAppJid('0661234567'), '213661234567@s.whatsapp.net');
+  assert.equal(clampAutoSendIntervalSec(2), 8);
+  assert.equal(clampAutoSendIntervalSec(15), 15);
+  assert.equal(clampAutoSendIntervalSec(500), 120);
+  const url = buildWhatsAppDesktopUrl('0661234567', 'مرحبا');
+  assert.equal(url.startsWith('whatsapp://send?phone=213661234567&text='), true);
+});
+
+test('Prevent assigning a used card to another student or duplicate active subject', () => {
+  const r1 = validateCardAssignment(10, 20, [], 1);
+  assert.equal(r1.ok, false);
+  if (!r1.ok) assert.equal(r1.error, 'هذه البطاقة مرتبطة مسبقا بتلميذ آخر');
+
+  const r2 = validateCardAssignment(10, 10, [{ subjectId: 2, remainingSessions: 3 }], 2);
+  assert.equal(r2.ok, false);
+
+  // Same student, different subject on same card -> allowed
+  const r3 = validateCardAssignment(10, 10, [{ subjectId: 2, remainingSessions: 3 }], 5);
+  assert.equal(r3.ok, true);
+});
+
+test('Renewal is allowed only when all existing subscriptions for that subject have 0 remaining sessions', () => {
+  assert.equal(canRenewSubscription([{ remainingSessions: 1 }]), false);
+  assert.equal(canRenewSubscription([{ remainingSessions: 0 }]), true);
+  assert.equal(
+    canRenewSubscription([{ remainingSessions: 0 }, { remainingSessions: 0 }]),
+    true
+  );
+});
+
+test('Credit, session value, and teacher share calculations', () => {
+  assert.equal(calculateCredit(3200, 2000), 1200);
+  assert.equal(calculateCredit(3200, 3200), 0);
+  const val = calculateSessionValue(3200, 8);
+  assert.equal(val, 400);
+  assert.equal(calculateTeacherShare(val, 60), 240);
+});
+
+test('Scan auto-matching picks scheduled group within 90 minutes or asks user to choose', () => {
+  const now = new Date('2026-12-07T14:15:00'); // Monday (getDay() === 1)
+  const groups = new Map<number, GroupItem>([
+    [
+      1,
+      {
+        id: 1,
+        subjectId: 10,
+        name: 'القسم الأول',
+        dayOfWeek: 1,
+        timeHHMM: '14:30',
+        createdAt: '',
+      },
+    ],
+    [
+      2,
+      {
+        id: 2,
+        subjectId: 11,
+        name: 'القسم الثاني',
+        dayOfWeek: 3,
+        timeHHMM: '10:00',
+        createdAt: '',
+      },
+    ],
+  ]);
+
+  const subs: Subscription[] = [
+    {
+      id: 100,
+      studentId: 1,
+      subjectId: 10,
+      packageId: 1,
+      groupId: 1,
+      barcode: '2000000000018',
+      totalSessions: 8,
+      remainingSessions: 5,
+      price: 3200,
+      paidAmount: 3200,
+      createdAt: '',
+      subjectName: 'رياضيات',
+    },
+    {
+      id: 101,
+      studentId: 1,
+      subjectId: 11,
+      packageId: 2,
+      groupId: 2,
+      barcode: '2000000000018',
+      totalSessions: 8,
+      remainingSessions: 4,
+      price: 3200,
+      paidAmount: 2000,
+      createdAt: '',
+      subjectName: 'فيزياء',
+    },
+  ];
+
+  const matched = resolveSubscriptionForScan(subs, groups, now);
+  assert.equal(matched.kind, 'auto');
+  if (matched.kind === 'auto') {
+    assert.equal(matched.subscription.id, 100);
+  }
+
+  // Far away time -> asks to choose
+  const farTime = new Date('2026-12-07T20:00:00');
+  const choose = resolveSubscriptionForScan(subs, groups, farTime);
+  assert.equal(choose.kind, 'choose');
+
+  // Depleted card -> returns depleted
+  const depleted = resolveSubscriptionForScan(
+    subs.map((s) => ({ ...s, remainingSessions: 0 })),
+    groups,
+    now
+  );
+  assert.equal(depleted.kind, 'depleted');
+});
+
+test('Monthly teacher payout filters only unpaid sessions in target month', () => {
+  const attendances = [
+    { id: 1, teacherId: 5, attendedAt: '2026-11-10T10:00:00', teacherPayoutId: null },
+    { id: 2, teacherId: 5, attendedAt: '2026-11-17T10:00:00', teacherPayoutId: 99 },
+    { id: 3, teacherId: 5, attendedAt: '2026-12-02T10:00:00', teacherPayoutId: null },
+    { id: 4, teacherId: 6, attendedAt: '2026-11-12T10:00:00', teacherPayoutId: null },
+  ];
+  const nov = filterUnpaidAttendancesForMonth(attendances, 5, '2026-11');
+  assert.equal(nov.length, 1);
+  assert.equal(nov[0].id, 1);
+});
+
+test('Attendance and absence WhatsApp message formatting', () => {
+  const attMsg = buildAttendanceMessageText({
+    studentName: 'أمين بن علي',
+    subjectName: 'رياضيات',
+    attendedAt: new Date('2026-12-07T14:30:00'),
+    remainingSessions: 3,
+    totalSessions: 4,
+    creditRemaining: 500,
+  });
+  assert.match(attMsg, /مدرسة إيديفيس الأخضرية/);
+  assert.match(attMsg, /تم تسجيل حضور التلميذ «أمين بن علي»/);
+  assert.match(attMsg, /الحصص المتبقية: 3 من 4/);
+  assert.match(attMsg, /المبلغ المتبقي: 500 دج/);
+
+  const absMsg = buildTeacherAbsenceMessageText({
+    subjectName: 'فيزياء',
+    teacherName: 'كريم منصوري',
+    studentName: 'سارة قاسمي',
+    dateStr: '2026-12-08',
+    note: 'ظرف عائلي طارئ',
+  });
+  assert.match(absMsg, /إعلام بغياب الأستاذ/);
+  assert.match(absMsg, /لن تُخصم هذه الحصة من رصيد التلميذ/);
+});

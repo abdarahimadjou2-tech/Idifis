@@ -1,0 +1,26 @@
+appId: dz.edifice.lakhdaria
+productName: مدرسة إيديفيس الأخضرية
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - electron/assets/**/*
+  - package.json
+asarUnpack:
+  - node_modules/better-sqlite3/**/*
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: electron/assets/icon.ico
+  artifactName: Ecole-Edifice-Lakhdaria-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: مدرسة إيديفيس الأخضرية
+  installerIcon: electron/assets/icon.ico
+  uninstallerIcon: electron/assets/icon.ico
