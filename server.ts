@@ -189,6 +189,21 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.post('/api/auth/barcode-login', (req, res) => {
+    try {
+      const { badgeCode } = (req.body || {}) as { badgeCode?: string };
+      const user = store.authenticateByBadgeCode(String(badgeCode ?? ''));
+      if (!user) {
+        res.status(401).json({ error: 'باركود المراقب غير صالح أو تم تجديده' });
+        return;
+      }
+      const token = signSessionToken(user);
+      res.json({ user, token });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.post('/api/auth/logout', (req, res) => {
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
@@ -608,7 +623,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
   });
 
   app.get('/api/users', requireAuth, requireDirector, (_req, res) => {
-    res.json(store.listUsersPublic());
+    res.json(store.listUsersWithBadges());
   });
 
   app.post('/api/users', requireAuth, requireDirector, (req, res) => {
@@ -617,6 +632,16 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       const u = store.createObserver(name || '', String(pin ?? ''));
       broadcastDataChanged('users');
       res.json(u);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/users/:id/rotate-badge', requireAuth, requireDirector, (req, res) => {
+    try {
+      const badgeCode = store.rotateObserverBadge(Number(req.params.id));
+      broadcastDataChanged('users');
+      res.json({ badgeCode });
     } catch (err) {
       handleErr(res, err);
     }

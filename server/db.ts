@@ -31,6 +31,7 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       role TEXT NOT NULL CHECK (role IN ('director', 'observer')),
       pinHash TEXT NOT NULL,
       pinSalt TEXT NOT NULL,
+      badgeCode TEXT,
       createdAt TEXT NOT NULL
     );
 
@@ -205,6 +206,15 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       PRAGMA foreign_keys = ON;
     `);
   }
+
+  // Safe migration for observer quick-login badgeCode on existing DBs
+  const userCols = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userCols.some((c) => c.name === 'badgeCode')) {
+    db.exec('ALTER TABLE users ADD COLUMN badgeCode TEXT');
+  }
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_badge ON users(badgeCode) WHERE badgeCode IS NOT NULL'
+  );
 
   // Initialize default pairing code & barcode counter if missing
   const existingCode = db

@@ -237,3 +237,74 @@ export function filterUnpaidAttendancesForMonth<
       a.attendedAt.slice(0, 7) === monthYYYYMM
   );
 }
+
+export function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function buildObserverPairQrPayload(serverUrl: string, pairingCode: string): string {
+  const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+  return `EDIFICE|P|${cleanUrl}|${pairingCode.trim()}`;
+}
+
+export function buildObserverLoginQrPayload(
+  serverUrl: string,
+  pairingCode: string,
+  badgeCode: string
+): string {
+  const cleanUrl = serverUrl.trim().replace(/\/+$/, '');
+  return `EDIFICE|L|${cleanUrl}|${pairingCode.trim()}|${badgeCode.trim().toUpperCase()}`;
+}
+
+export type ObserverScanAction =
+  | { kind: 'pair'; serverUrl: string; pairingCode: string }
+  | { kind: 'pair_and_login'; serverUrl: string; pairingCode: string; badgeCode: string }
+  | { kind: 'login'; badgeCode: string };
+
+export function parseObserverScanPayload(raw: string): ObserverScanAction | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^EDF-[A-Z0-9]{8,16}$/i.test(trimmed)) {
+    return { kind: 'login', badgeCode: trimmed.toUpperCase() };
+  }
+
+  const parts = trimmed.split('|');
+  if (parts[0] === 'EDIFICE' && parts[1] === 'P' && parts.length === 4) {
+    const serverUrl = parts[2].trim().replace(/\/+$/, '');
+    const pairingCode = parts[3].trim();
+    if (!isSafeHttpUrl(serverUrl) || !/^\d{6}$/.test(pairingCode)) return null;
+    return { kind: 'pair', serverUrl, pairingCode };
+  }
+
+  if (parts[0] === 'EDIFICE' && parts[1] === 'L' && parts.length === 5) {
+    const serverUrl = parts[2].trim().replace(/\/+$/, '');
+    const pairingCode = parts[3].trim();
+    const badgeCode = parts[4].trim().toUpperCase();
+    if (
+      !isSafeHttpUrl(serverUrl) ||
+      !/^\d{6}$/.test(pairingCode) ||
+      !/^EDF-[A-Z0-9]{8,16}$/.test(badgeCode)
+    ) {
+      return null;
+    }
+    return { kind: 'pair_and_login', serverUrl, pairingCode, badgeCode };
+  }
+
+  return null;
+}
+
+export function pickPreferredLanUrl(lanAddresses: string[], fallbackOrigin: string): string {
+  const clean = lanAddresses.filter((u) => isSafeHttpUrl(u));
+  const preferred =
+    clean.find((u) => /^https?:\/\/(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(u)) ||
+    clean.find((u) => !u.includes('169.254.')) ||
+    clean[0];
+  return preferred || fallbackOrigin;
+}
+

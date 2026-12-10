@@ -14,6 +14,10 @@ export interface UserPublic {
   createdAt: string;
 }
 
+export interface UserWithBadge extends UserPublic {
+  badgeCode: string | null;
+}
+
 export interface Teacher {
   id: number;
   name: string;

@@ -30,6 +30,7 @@ import {
   TeacherPayout,
   UserPublic,
   UserRole,
+  UserWithBadge,
 } from '../src/shared/types';
 import { generateSalt, hashDeviceToken, hashPin, verifyPin } from './auth';
 
@@ -106,7 +107,50 @@ export class SchoolStore {
     };
   }
 
-  createObserver(name: string, pin: string): UserPublic {
+  private generateBadgeCode(): string {
+    return `EDF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+  }
+
+  listUsersWithBadges(): UserWithBadge[] {
+    const rows = this.db
+      .prepare('SELECT id, name, role, badgeCode, createdAt FROM users ORDER BY role ASC, id ASC')
+      .all() as UserWithBadge[];
+
+    for (const row of rows) {
+      if (row.role === 'observer' && !row.badgeCode) {
+        const fresh = this.generateBadgeCode();
+        this.db.prepare('UPDATE users SET badgeCode = ? WHERE id = ?').run(fresh, row.id);
+        row.badgeCode = fresh;
+      }
+    }
+    return rows;
+  }
+
+  authenticateByBadgeCode(badgeCode: string): UserPublic | null {
+    const clean = badgeCode.trim().toUpperCase();
+    if (!/^EDF-[A-Z0-9]{8,16}$/.test(clean)) return null;
+    const row = this.db
+      .prepare(
+        "SELECT id, name, role, createdAt FROM users WHERE badgeCode = ? AND role = 'observer'"
+      )
+      .get(clean) as UserPublic | undefined;
+    return row ?? null;
+  }
+
+  rotateObserverBadge(userId: number): string {
+    const target = this.db.prepare('SELECT role FROM users WHERE id = ?').get(userId) as
+      | { role: UserRole }
+      | undefined;
+    if (!target) throw new Error('المستخدم غير موجود');
+    if (target.role !== 'observer') {
+      throw new Error('بطاقة الباركود السريعة مخصصة لحسابات المراقبين فقط');
+    }
+    const fresh = this.generateBadgeCode();
+    this.db.prepare('UPDATE users SET badgeCode = ? WHERE id = ?').run(fresh, userId);
+    return fresh;
+  }
+
+  createObserver(name: string, pin: string): UserWithBadge {
     const cleanName = name.trim();
     if (!cleanName) throw new Error('أدخل اسم المراقب');
     if (!/^\d{4,}$/.test(pin.trim())) {
@@ -114,14 +158,18 @@ export class SchoolStore {
     }
     const salt = generateSalt();
     const pinHash = hashPin(pin.trim(), salt);
+    const badgeCode = this.generateBadgeCode();
     const createdAt = this.nowIso();
     const info = this.db
-      .prepare('INSERT INTO users (name, role, pinHash, pinSalt, createdAt) VALUES (?, ?, ?, ?, ?)')
-      .run(cleanName, 'observer', pinHash, salt, createdAt);
+      .prepare(
+        'INSERT INTO users (name, role, pinHash, pinSalt, badgeCode, createdAt) VALUES (?, ?, ?, ?, ?, ?)'
+      )
+      .run(cleanName, 'observer', pinHash, salt, badgeCode, createdAt);
     return {
       id: Number(info.lastInsertRowid),
       name: cleanName,
       role: 'observer',
+      badgeCode,
       createdAt,
     };
   }

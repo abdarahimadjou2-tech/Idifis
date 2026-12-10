@@ -12,7 +12,14 @@ import {
   Upload,
   Wifi,
 } from 'lucide-react';
+import { BarcodeSvg } from '../components/BarcodeSvg';
+import { QrCodeImg } from '../components/QrCodeImg';
 import { apiRequest, getAuthToken, getBaseUrl } from '../lib/api';
+import {
+  buildObserverLoginQrPayload,
+  buildObserverPairQrPayload,
+  pickPreferredLanUrl,
+} from '../shared/rules';
 import {
   ARABIC_DAYS,
   GroupItem,
@@ -22,7 +29,7 @@ import {
   PairedDevice,
   Subject,
   Teacher,
-  UserPublic,
+  UserWithBadge,
 } from '../shared/types';
 
 interface AdminOverview {
@@ -69,7 +76,8 @@ export function AdminFinancePage({
     packages: [],
     groups: [],
   });
-  const [users, setUsers] = useState<UserPublic[]>([]);
+  const [users, setUsers] = useState<UserWithBadge[]>([]);
+  const [selectedLanUrl, setSelectedLanUrl] = useState<string>('');
 
   // 1. Add Subject
   const [subName, setSubName] = useState('');
@@ -126,7 +134,7 @@ export function AdminFinancePage({
       const [ov, cat, usrs, wa] = await Promise.all([
         apiRequest<AdminOverview>('/api/admin/overview'),
         apiRequest<CatalogData>('/api/catalog'),
-        apiRequest<UserPublic[]>('/api/users'),
+        apiRequest<UserWithBadge[]>('/api/users'),
         apiRequest<{
           status: 'disconnected' | 'connecting' | 'qr' | 'connected';
           qrDataUrl: string | null;
@@ -142,6 +150,12 @@ export function AdminFinancePage({
       setWaState(wa);
       setWaIntervalDraft(String(wa.intervalSeconds ?? 12));
       setAutoDir(ov.autoBackupDir || '');
+      setSelectedLanUrl((prev) => {
+        if (prev && (ov.lanAddresses.includes(prev) || prev === window.location.origin)) {
+          return prev;
+        }
+        return pickPreferredLanUrl(ov.lanAddresses, window.location.origin);
+      });
 
       if (cat.teachers.length > 0 && !cat.teachers.some((t) => t.id === subTeacherId)) {
         setSubTeacherId(cat.teachers[0].id);
@@ -308,10 +322,20 @@ export function AdminFinancePage({
       });
       setObsName('');
       setObsPin('');
-      notify('success', 'تمت إضافة حساب المراقب');
+      notify('success', 'تمت إضافة حساب المراقب وتوليد باركود الدخول تلقائيا');
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر إضافة المراقب');
+    }
+  };
+
+  const handleRotateObserverBadge = async (userId: number) => {
+    try {
+      await apiRequest(`/api/users/${userId}/rotate-badge`, { method: 'POST' });
+      notify('success', 'تم تجديد باركود الدخول السريع للمراقب');
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تجديد الباركود');
     }
   };
 
@@ -819,26 +843,78 @@ export function AdminFinancePage({
           </button>
         </form>
         <div className="divide-y divide-slate-100">
-          {users.map((u) => (
-            <div key={u.id} className="py-2 flex items-center justify-between text-sm">
-              <div>
-                <span className="font-semibold">{u.name}</span> ·{' '}
-                <span className="text-blue-700 font-semibold">
-                  {u.role === 'director' ? 'مدير' : 'مراقب'}
-                </span>
+          {users.map((u) => {
+            const effectiveLanUrl =
+              selectedLanUrl || pickPreferredLanUrl(overview?.lanAddresses ?? [], window.location.origin);
+            const fullQrPayload =
+              u.role === 'observer' && u.badgeCode && overview?.pairingCode
+                ? buildObserverLoginQrPayload(effectiveLanUrl, overview.pairingCode, u.badgeCode)
+                : '';
+
+            return (
+              <div key={u.id} className="py-3 space-y-3 text-sm">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="font-semibold">{u.name}</span> ·{' '}
+                    <span className="text-blue-700 font-semibold">
+                      {u.role === 'director' ? 'مدير' : 'مراقب'}
+                    </span>
+                  </div>
+                  {u.role !== 'director' && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleRotateObserverBadge(u.id)}
+                        className="px-2.5 py-1 rounded-lg border border-blue-200 text-blue-800 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>تجديد الباركود</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`حذف المستخدم ${u.name}`}
+                        onClick={() => handleDelete(`/api/users/${u.id}`)}
+                        className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {u.role === 'observer' && u.badgeCode && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 bg-blue-50/60 border border-blue-100 rounded-xl p-3.5 items-center">
+                    <div className="space-y-1.5 text-center">
+                      <div className="text-xs font-bold text-slate-700">
+                        باركود الدخول السريع (قارئ الباركود USB)
+                      </div>
+                      <div className="bg-white rounded-xl p-2 border border-blue-100">
+                        <BarcodeSvg value={u.badgeCode} height={42} width={1.5} />
+                      </div>
+                    </div>
+
+                    {fullQrPayload && (
+                      <div className="flex items-center gap-3 justify-center md:justify-start">
+                        <QrCodeImg
+                          value={fullQrPayload}
+                          size={112}
+                          alt={`رمز QR دخول المراقب ${u.name}`}
+                        />
+                        <div className="space-y-1">
+                          <div className="text-xs font-bold text-slate-800">
+                            رمز QR للربط والدخول المباشر
+                          </div>
+                          <p className="text-[11px] text-slate-600 leading-relaxed">
+                            يمسحه المراقب لربط جهازه والدخول مباشرة لحسابه دون كتابة أي عنوان أو رمز.
+                          </p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              {u.role !== 'director' && (
-                <button
-                  type="button"
-                  aria-label={`حذف المستخدم ${u.name}`}
-                  onClick={() => handleDelete(`/api/users/${u.id}`)}
-                  className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -921,7 +997,7 @@ export function AdminFinancePage({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-blue-50/70 border border-blue-100 rounded-xl p-4">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 bg-blue-50/70 border border-blue-100 rounded-xl p-4 items-center">
           <div>
             <div className="text-xs font-semibold text-slate-600">رمز الاقتران (6 أرقام)</div>
             <div className="text-3xl font-bold text-blue-800 tracking-widest mt-1 tabular-nums" dir="ltr">
@@ -929,15 +1005,44 @@ export function AdminFinancePage({
             </div>
           </div>
           <div>
-            <div className="text-xs font-semibold text-slate-600">عناوين الخادم على الشبكة</div>
-            <div className="mt-1 space-y-1 text-xs font-mono text-slate-800" dir="ltr">
-              {overview?.lanAddresses && overview.lanAddresses.length > 0 ? (
-                overview.lanAddresses.map((addr) => <div key={addr}>{addr}</div>)
-              ) : (
-                <div>{window.location.origin}</div>
-              )}
-            </div>
+            <label htmlFor="lan-url-select" className="block text-xs font-semibold text-slate-600 mb-1">
+              عنوان الخادم المستخدم في رمز QR
+            </label>
+            <select
+              id="lan-url-select"
+              dir="ltr"
+              value={
+                selectedLanUrl || pickPreferredLanUrl(overview?.lanAddresses ?? [], window.location.origin)
+              }
+              onChange={(e) => setSelectedLanUrl(e.target.value)}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-blue-200 bg-white text-xs font-mono text-slate-800"
+            >
+              {(overview?.lanAddresses && overview.lanAddresses.length > 0
+                ? Array.from(new Set([...overview.lanAddresses, window.location.origin]))
+                : [window.location.origin]
+              ).map((addr) => (
+                <option key={addr} value={addr}>
+                  {addr}
+                </option>
+              ))}
+            </select>
           </div>
+          {overview?.pairingCode && (
+            <div className="flex items-center gap-3 justify-center md:justify-end">
+              <QrCodeImg
+                value={buildObserverPairQrPayload(
+                  selectedLanUrl || pickPreferredLanUrl(overview.lanAddresses, window.location.origin),
+                  overview.pairingCode
+                )}
+                size={104}
+                alt="رمز QR لربط جهاز مراقب تلقائيا"
+              />
+              <div className="text-xs text-slate-600">
+                <div className="font-bold text-slate-800">QR ربط الجهاز</div>
+                <div>يمسح لربط الجهاز فورا</div>
+              </div>
+            </div>
+          )}
         </div>
 
         <div>

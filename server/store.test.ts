@@ -226,3 +226,20 @@ test('Bulk message queue, oldest pending lookup, and WhatsApp sent/failed status
   assert.equal(store.getOldestPendingMessage(), null);
 });
 
+test('Observer badge barcode authenticates observer and invalidates old code upon rotation', () => {
+  const { store } = makeStore();
+  const obs = store.createObserver('كريم المراقب', '4321');
+  assert.ok(obs.badgeCode && obs.badgeCode.startsWith('EDF-'));
+
+  const authed = store.authenticateByBadgeCode(obs.badgeCode.toLowerCase());
+  assert.ok(authed);
+  assert.equal(authed.id, obs.id);
+  assert.equal(authed.role, 'observer');
+
+  const rotated = store.rotateObserverBadge(obs.id);
+  assert.notEqual(rotated, obs.badgeCode);
+  assert.equal(store.authenticateByBadgeCode(obs.badgeCode), null);
+  assert.equal(store.authenticateByBadgeCode(rotated)?.id, obs.id);
+});
+
+

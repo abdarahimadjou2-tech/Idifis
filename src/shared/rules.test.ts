@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAttendanceMessageText,
+  buildObserverLoginQrPayload,
+  buildObserverPairQrPayload,
   buildTeacherAbsenceMessageText,
   buildWhatsAppDesktopUrl,
   calculateCredit,
@@ -15,6 +17,8 @@ import {
   generateEan13,
   isValidAlgerianPhone,
   isValidEan13,
+  parseObserverScanPayload,
+  pickPreferredLanUrl,
   resolveSubscriptionForScan,
   validateCardAssignment,
 } from './rules';
@@ -196,3 +200,44 @@ test('Attendance and absence WhatsApp message formatting', () => {
   assert.match(absMsg, /إعلام بغياب الأستاذ/);
   assert.match(absMsg, /لن تُخصم هذه الحصة من رصيد التلميذ/);
 });
+
+test('Observer pairing & quick-login barcode/QR payload parsing and URL safety', () => {
+  const pairQr = buildObserverPairQrPayload('http://192.168.1.25:3000/', '483492');
+  assert.deepEqual(parseObserverScanPayload(pairQr), {
+    kind: 'pair',
+    serverUrl: 'http://192.168.1.25:3000',
+    pairingCode: '483492',
+  });
+
+  const fullQr = buildObserverLoginQrPayload(
+    'http://192.168.1.25:3000',
+    '483492',
+    'edf-a1b2c3d4e5'
+  );
+  assert.deepEqual(parseObserverScanPayload(fullQr), {
+    kind: 'pair_and_login',
+    serverUrl: 'http://192.168.1.25:3000',
+    pairingCode: '483492',
+    badgeCode: 'EDF-A1B2C3D4E5',
+  });
+
+  assert.deepEqual(parseObserverScanPayload('edf-9988aabbcc'), {
+    kind: 'login',
+    badgeCode: 'EDF-9988AABBCC',
+  });
+
+  // Reject unsafe schemes or malformed payloads
+  assert.equal(parseObserverScanPayload('EDIFICE|P|javascript:alert(1)|483492'), null);
+  assert.equal(parseObserverScanPayload('EDIFICE|L|http://192.168.1.25:3000|12|EDF-AABBCCDD'), null);
+  assert.equal(parseObserverScanPayload('2000000000015'), null);
+
+  // Prefer real private LAN IP over APIPA link-local
+  assert.equal(
+    pickPreferredLanUrl(
+      ['http://169.254.8.1:3000', 'http://192.168.1.50:3000'],
+      'http://localhost:3000'
+    ),
+    'http://192.168.1.50:3000'
+  );
+});
+
