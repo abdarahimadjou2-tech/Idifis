@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'fs';
 import path from 'path';
+import { generatePackageEan13 } from '../src/shared/rules';
 
 export function createDatabase(dbFilePath?: string): Database.Database {
   const resolvedPath =
@@ -67,6 +68,7 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       name TEXT NOT NULL,
       sessionsCount INTEGER NOT NULL CHECK (sessionsCount > 0),
       price REAL NOT NULL CHECK (price >= 0),
+      barcode TEXT,
       createdAt TEXT NOT NULL,
       FOREIGN KEY (subjectId) REFERENCES subjects(id) ON DELETE CASCADE
     );
@@ -96,6 +98,13 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS issued_barcodes (
+      barcode TEXT PRIMARY KEY,
+      sequenceNum INTEGER NOT NULL DEFAULT 0,
+      createdAt TEXT NOT NULL,
+      printedAt TEXT
+    );
+
     CREATE TABLE IF NOT EXISTS subscriptions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       studentId INTEGER NOT NULL,
@@ -107,6 +116,9 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       remainingSessions INTEGER NOT NULL CHECK (remainingSessions >= 0),
       price REAL NOT NULL CHECK (price >= 0),
       paidAmount REAL NOT NULL CHECK (paidAmount >= 0),
+      status TEXT NOT NULL DEFAULT 'active',
+      cancelledAt TEXT,
+      refundedAmount REAL NOT NULL DEFAULT 0,
       createdAt TEXT NOT NULL,
       FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE,
       FOREIGN KEY (subjectId) REFERENCES subjects(id) ON DELETE RESTRICT,
@@ -126,10 +138,13 @@ export function createDatabase(dbFilePath?: string): Database.Database {
 
     CREATE TABLE IF NOT EXISTS attendances (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      studentId INTEGER NOT NULL,
-      subscriptionId INTEGER NOT NULL,
+      studentId INTEGER,
+      subscriptionId INTEGER,
       subjectId INTEGER NOT NULL,
       teacherId INTEGER NOT NULL,
+      packageId INTEGER,
+      walkInStudentName TEXT,
+      paymentId INTEGER,
       attendedAt TEXT NOT NULL,
       sessionValue REAL NOT NULL,
       teacherPercentage REAL NOT NULL,
@@ -138,18 +153,22 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       FOREIGN KEY (subscriptionId) REFERENCES subscriptions(id) ON DELETE CASCADE,
       FOREIGN KEY (subjectId) REFERENCES subjects(id) ON DELETE RESTRICT,
       FOREIGN KEY (teacherId) REFERENCES teachers(id) ON DELETE RESTRICT,
+      FOREIGN KEY (packageId) REFERENCES packages(id) ON DELETE SET NULL,
       FOREIGN KEY (teacherPayoutId) REFERENCES teacher_payouts(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS payments (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      subscriptionId INTEGER NOT NULL,
-      studentId INTEGER NOT NULL,
-      amount REAL NOT NULL CHECK (amount > 0),
+      subscriptionId INTEGER,
+      studentId INTEGER,
+      packageId INTEGER,
+      walkInStudentName TEXT,
+      amount REAL NOT NULL CHECK (amount != 0),
       paidAt TEXT NOT NULL,
-      type TEXT NOT NULL CHECK (type IN ('registration', 'credit_settlement', 'renewal')),
+      type TEXT NOT NULL CHECK (type IN ('registration', 'credit_settlement', 'renewal', 'session_dropin', 'refund')),
       FOREIGN KEY (subscriptionId) REFERENCES subscriptions(id) ON DELETE CASCADE,
-      FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE
+      FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE,
+      FOREIGN KEY (packageId) REFERENCES packages(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS message_queue (
@@ -197,6 +216,8 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_msg_status ON message_queue(status);
     CREATE INDEX IF NOT EXISTS idx_notes_author ON observer_notes(authorId, createdAt);
     CREATE INDEX IF NOT EXISTS idx_notes_date ON observer_notes(createdAt);
+    CREATE INDEX IF NOT EXISTS idx_issued_barcodes_seq ON issued_barcodes(sequenceNum);
+    CREATE INDEX IF NOT EXISTS idx_issued_barcodes_printed ON issued_barcodes(printedAt);
   `);
 
   // Safe migration if an existing DB was created before 'sent'/'failed' statuses
@@ -235,6 +256,108 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_users_badge ON users(badgeCode) WHERE badgeCode IS NOT NULL'
   );
 
+  // Safe migration for packages.barcode
+  const pkgCols = db.prepare('PRAGMA table_info(packages)').all() as Array<{ name: string }>;
+  if (!pkgCols.some((c) => c.name === 'barcode')) {
+    db.exec('ALTER TABLE packages ADD COLUMN barcode TEXT');
+  }
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_packages_barcode ON packages(barcode) WHERE barcode IS NOT NULL'
+  );
+
+  // Backfill barcodes for any existing packages without one
+  const missingPkgBarcodes = db
+    .prepare("SELECT id FROM packages WHERE barcode IS NULL OR barcode = ''")
+    .all() as Array<{ id: number }>;
+  if (missingPkgBarcodes.length > 0) {
+    const updPkg = db.prepare('UPDATE packages SET barcode = ? WHERE id = ?');
+    for (const p of missingPkgBarcodes) {
+      updPkg.run(generatePackageEan13(p.id), p.id);
+    }
+  }
+
+  // Safe migration for subscriptions cancellation fields
+  const subCols = db.prepare('PRAGMA table_info(subscriptions)').all() as Array<{ name: string }>;
+  if (!subCols.some((c) => c.name === 'status')) {
+    db.exec("ALTER TABLE subscriptions ADD COLUMN status TEXT NOT NULL DEFAULT 'active'");
+  }
+  if (!subCols.some((c) => c.name === 'cancelledAt')) {
+    db.exec('ALTER TABLE subscriptions ADD COLUMN cancelledAt TEXT');
+  }
+  if (!subCols.some((c) => c.name === 'refundedAmount')) {
+    db.exec('ALTER TABLE subscriptions ADD COLUMN refundedAmount REAL NOT NULL DEFAULT 0');
+  }
+
+  // Safe migration for attendances (nullable studentId/subscriptionId + walk-in drop-in columns)
+  const attCols = db.prepare('PRAGMA table_info(attendances)').all() as Array<{ name: string }>;
+  if (!attCols.some((c) => c.name === 'walkInStudentName')) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE attendances_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        studentId INTEGER,
+        subscriptionId INTEGER,
+        subjectId INTEGER NOT NULL,
+        teacherId INTEGER NOT NULL,
+        packageId INTEGER,
+        walkInStudentName TEXT,
+        paymentId INTEGER,
+        attendedAt TEXT NOT NULL,
+        sessionValue REAL NOT NULL,
+        teacherPercentage REAL NOT NULL,
+        teacherPayoutId INTEGER,
+        FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE,
+        FOREIGN KEY (subscriptionId) REFERENCES subscriptions(id) ON DELETE CASCADE,
+        FOREIGN KEY (subjectId) REFERENCES subjects(id) ON DELETE RESTRICT,
+        FOREIGN KEY (teacherId) REFERENCES teachers(id) ON DELETE RESTRICT,
+        FOREIGN KEY (packageId) REFERENCES packages(id) ON DELETE SET NULL,
+        FOREIGN KEY (teacherPayoutId) REFERENCES teacher_payouts(id) ON DELETE SET NULL
+      );
+      INSERT INTO attendances_new (id, studentId, subscriptionId, subjectId, teacherId, attendedAt, sessionValue, teacherPercentage, teacherPayoutId)
+      SELECT id, studentId, subscriptionId, subjectId, teacherId, attendedAt, sessionValue, teacherPercentage, teacherPayoutId FROM attendances;
+      DROP TABLE attendances;
+      ALTER TABLE attendances_new RENAME TO attendances;
+      CREATE INDEX IF NOT EXISTS idx_att_student ON attendances(studentId);
+      CREATE INDEX IF NOT EXISTS idx_att_teacher ON attendances(teacherId);
+      CREATE INDEX IF NOT EXISTS idx_att_date ON attendances(attendedAt);
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
+  // Safe migration for payments (nullable studentId/subscriptionId + negative refunds + drop-in sessions)
+  const paySchema = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'")
+    .get() as { sql: string } | undefined;
+  if (
+    paySchema &&
+    (!paySchema.sql.includes("'session_dropin'") ||
+      !paySchema.sql.includes("'refund'") ||
+      !paySchema.sql.includes('walkInStudentName'))
+  ) {
+    db.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE payments_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subscriptionId INTEGER,
+        studentId INTEGER,
+        packageId INTEGER,
+        walkInStudentName TEXT,
+        amount REAL NOT NULL CHECK (amount != 0),
+        paidAt TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('registration', 'credit_settlement', 'renewal', 'session_dropin', 'refund')),
+        FOREIGN KEY (subscriptionId) REFERENCES subscriptions(id) ON DELETE CASCADE,
+        FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE CASCADE,
+        FOREIGN KEY (packageId) REFERENCES packages(id) ON DELETE SET NULL
+      );
+      INSERT INTO payments_new (id, subscriptionId, studentId, amount, paidAt, type)
+      SELECT id, subscriptionId, studentId, amount, paidAt, type FROM payments;
+      DROP TABLE payments;
+      ALTER TABLE payments_new RENAME TO payments;
+      CREATE INDEX IF NOT EXISTS idx_pay_date ON payments(paidAt);
+      PRAGMA foreign_keys = ON;
+    `);
+  }
+
   // Initialize default pairing code & barcode counter if missing
   const existingCode = db
     .prepare('SELECT value FROM app_meta WHERE key = ?')
@@ -250,6 +373,34 @@ export function createDatabase(dbFilePath?: string): Database.Database {
   if (!existingCounter) {
     db.prepare('INSERT INTO app_meta (key, value) VALUES (?, ?)').run('barcodeCounter', '0');
   }
+
+  // Backfill permanent issued_barcodes registry from any existing cards/subscriptions
+  db.exec(`
+    INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt)
+    SELECT
+      barcode,
+      CASE
+        WHEN length(barcode) = 13 AND substr(barcode, 1, 3) = '200' AND substr(barcode, 4, 9) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+        THEN CAST(substr(barcode, 4, 9) AS INTEGER)
+        ELSE 0
+      END,
+      createdAt,
+      createdAt
+    FROM cards;
+
+    INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt)
+    SELECT
+      barcode,
+      CASE
+        WHEN length(barcode) = 13 AND substr(barcode, 1, 3) = '200' AND substr(barcode, 4, 9) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+        THEN CAST(substr(barcode, 4, 9) AS INTEGER)
+        ELSE 0
+      END,
+      MIN(createdAt),
+      MIN(createdAt)
+    FROM subscriptions
+    GROUP BY barcode;
+  `);
 
   return db;
 }

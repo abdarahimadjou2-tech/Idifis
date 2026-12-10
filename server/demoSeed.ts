@@ -4,6 +4,7 @@ import {
   calculateSessionValue,
   calculateTeacherShare,
   generateEan13,
+  generatePackageEan13,
 } from '../src/shared/rules';
 import { LEVELS, Level } from '../src/shared/types';
 import { SchoolStore } from './store';
@@ -119,7 +120,11 @@ export function seedDemoData(store: SchoolStore): {
       const subjectId = Number(sInfo.lastInsertRowid);
 
       const p4 = insPkg.run(subjectId, 'باقة 4 حصص', 4, sp.basePrice4, daysAgoIso(40));
+      const p4Id = Number(p4.lastInsertRowid);
+      db.prepare('UPDATE packages SET barcode = ? WHERE id = ?').run(generatePackageEan13(p4Id), p4Id);
       const p8 = insPkg.run(subjectId, 'باقة 8 حصص', 8, sp.basePrice8, daysAgoIso(40));
+      const p8Id = Number(p8.lastInsertRowid);
+      db.prepare('UPDATE packages SET barcode = ? WHERE id = ?').run(generatePackageEan13(p8Id), p8Id);
 
       // Schedule group 1 on today's day-of-week for half of subjects so auto-match is demonstrable
       const dow1 = idx % 2 === 0 ? todayDow : (todayDow + 2) % 7;
@@ -150,6 +155,9 @@ export function seedDemoData(store: SchoolStore): {
     );
     const insCard = db.prepare(
       'INSERT INTO cards (barcode, studentId, createdAt) VALUES (?, ?, ?)'
+    );
+    const insIssuedBarcode = db.prepare(
+      'INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt) VALUES (?, ?, ?, ?)'
     );
     const insSub = db.prepare(
       `INSERT INTO subscriptions
@@ -186,6 +194,7 @@ export function seedDemoData(store: SchoolStore): {
 
       const barcode = generateEan13(i);
       insCard.run(barcode, studentId, createdAt);
+      insIssuedBarcode.run(barcode, i, createdAt, createdAt);
 
       // Enroll 1, 2, or 3 subjects on the same card
       const subjectsForStudent = i % 3 === 0 ? 2 : i % 10 === 0 ? 3 : 1;

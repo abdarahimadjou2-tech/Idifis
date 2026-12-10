@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { RotateCcw, Search } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, enqueueOfflineMutation, isNetworkError } from '../lib/api';
 import { formatArabicDateTime } from '../shared/rules';
 import { PaymentRecord } from '../shared/types';
 
@@ -24,9 +24,13 @@ interface CreditsResponse {
 
 export function CreditsPage({
   refreshTick,
+  isOffline,
+  onOfflineQueueChange,
   notify,
 }: {
   refreshTick: number;
+  isOffline: boolean;
+  onOfflineQueueChange: () => void;
   notify: (type: 'success' | 'error', msg: string) => void;
 }) {
   const [data, setData] = useState<CreditsResponse>({
@@ -63,20 +67,51 @@ export function CreditsPage({
   const handleSettle = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settleTarget) return;
+    const payload = {
+      subscriptionId: settleTarget.subscriptionId,
+      amount: Number(settleAmount),
+    };
+
+    if (isOffline || !navigator.onLine) {
+      enqueueOfflineMutation({
+        id: crypto.randomUUID(),
+        path: '/api/credits/settle',
+        method: 'POST',
+        body: payload,
+        label: `تسوية كريدي (${settleTarget.studentName})`,
+        queuedAt: new Date().toISOString(),
+      });
+      onOfflineQueueChange();
+      setSettleTarget(null);
+      notify('success', 'تم حفظ التسوية محلياً وسيتم إرسالها تلقائياً عند عودة الاتصال');
+      return;
+    }
+
     setBusy(true);
     try {
       await apiRequest('/api/credits/settle', {
         method: 'POST',
-        body: JSON.stringify({
-          subscriptionId: settleTarget.subscriptionId,
-          amount: Number(settleAmount),
-        }),
+        body: JSON.stringify(payload),
       });
       notify('success', 'تم تسجيل التسوية بنجاح');
       setSettleTarget(null);
       await load();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'تعذر تسجيل التسوية');
+      if (isNetworkError(err)) {
+        enqueueOfflineMutation({
+          id: crypto.randomUUID(),
+          path: '/api/credits/settle',
+          method: 'POST',
+          body: payload,
+          label: `تسوية كريدي (${settleTarget.studentName})`,
+          queuedAt: new Date().toISOString(),
+        });
+        onOfflineQueueChange();
+        setSettleTarget(null);
+        notify('success', 'انقطع الاتصال — حُفظت التسوية محلياً وستُرسل تلقائياً');
+      } else {
+        notify('error', err instanceof Error ? err.message : 'تعذر تسجيل التسوية');
+      }
     } finally {
       setBusy(false);
     }

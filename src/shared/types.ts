@@ -5,7 +5,14 @@ export type UserRole = 'director' | 'observer';
 
 export type MessageStatus = 'pending' | 'simulated' | 'opened' | 'sent' | 'failed';
 
-export type PaymentType = 'registration' | 'credit_settlement' | 'renewal';
+export type PaymentType =
+  | 'registration'
+  | 'credit_settlement'
+  | 'renewal'
+  | 'session_dropin'
+  | 'refund';
+
+export type SubscriptionStatus = 'active' | 'cancelled';
 
 export interface UserPublic {
   id: number;
@@ -41,6 +48,7 @@ export interface PackageItem {
   name: string;
   sessionsCount: number;
   price: number;
+  barcode: string;
   createdAt: string;
 }
 
@@ -73,6 +81,9 @@ export interface Subscription {
   remainingSessions: number;
   price: number;
   paidAmount: number;
+  status?: SubscriptionStatus;
+  cancelledAt?: string | null;
+  refundedAmount?: number;
   createdAt: string;
   subjectName?: string;
   subjectLevel?: Level;
@@ -84,10 +95,13 @@ export interface Subscription {
 
 export interface AttendanceRecord {
   id: number;
-  studentId: number;
-  subscriptionId: number;
+  studentId: number | null;
+  subscriptionId: number | null;
   subjectId: number;
   teacherId: number;
+  packageId?: number | null;
+  walkInStudentName?: string | null;
+  paymentId?: number | null;
   attendedAt: string;
   sessionValue: number;
   teacherPercentage: number;
@@ -95,17 +109,22 @@ export interface AttendanceRecord {
   studentName?: string;
   subjectName?: string;
   teacherName?: string;
+  packageName?: string | null;
+  isDropIn?: boolean;
 }
 
 export interface PaymentRecord {
   id: number;
-  subscriptionId: number;
-  studentId: number;
+  subscriptionId: number | null;
+  studentId: number | null;
+  packageId?: number | null;
+  walkInStudentName?: string | null;
   amount: number;
   paidAt: string;
   type: PaymentType;
   studentName?: string;
   subjectName?: string;
+  packageName?: string | null;
 }
 
 export interface TeacherPayout {
@@ -156,6 +175,22 @@ export type ScanOutcome =
       message: MessageQueueItem;
     }
   | {
+      status: 'package_session_prompt';
+      pkg: PackageItem;
+      subject: Subject;
+      defaultSessionPrice: number;
+    }
+  | {
+      status: 'package_session_success';
+      pkg: PackageItem;
+      subject: Subject;
+      studentName: string;
+      studentId: number | null;
+      amount: number;
+      attendance: AttendanceRecord;
+      payment: PaymentRecord;
+    }
+  | {
       status: 'choose_subject';
       student: Student;
       options: Subscription[];
@@ -197,6 +232,35 @@ export interface ObserverNoteQuotaStatus {
   nextAvailableAt: string | null;
   currentPeriodLabel: string;
   latestOwnNote: ObserverNote | null;
+}
+
+export interface TwoHourPaymentSlot {
+  periodLabel: string;
+  startIso: string;
+  endIso: string;
+  totalAmount: number;
+  positiveAmount: number;
+  refundAmount: number;
+  paymentsCount: number;
+  isCurrent: boolean;
+}
+
+export interface TwoHourPaymentsSummary {
+  date: string;
+  periodLabel: string;
+  windowStartIso: string;
+  windowEndIso: string;
+  totalAmount: number;
+  paymentsCount: number;
+  byType: {
+    registration: number;
+    credit_settlement: number;
+    renewal: number;
+    session_dropin: number;
+    refund: number;
+  };
+  payments: PaymentRecord[];
+  todaySlots: TwoHourPaymentSlot[];
 }
 
 export const ARABIC_DAYS = [

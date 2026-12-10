@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Banknote,
   CheckCircle2,
   MessageCircle,
+  Package,
   QrCode,
   RefreshCw,
   Search,
@@ -12,15 +14,22 @@ import {
 } from 'lucide-react';
 import {
   apiRequest,
+  enqueueOfflineMutation,
   enqueueOfflineScan,
+  isNetworkError,
   openWhatsAppProtocol,
   SCANNER_BANNER_PATH,
 } from '../lib/api';
-import { buildWhatsAppDesktopUrl, formatArabicDateTime } from '../shared/rules';
+import {
+  buildWhatsAppDesktopUrl,
+  calculateSessionValue,
+  formatArabicDateTime,
+} from '../shared/rules';
 import {
   PackageItem,
   ScanOutcome,
   Student,
+  Subject,
   Subscription,
 } from '../shared/types';
 
@@ -52,26 +61,37 @@ export function ScannerPage({
   // Renewal modal
   const [renewTarget, setRenewTarget] = useState<Subscription | null>(null);
   const [packages, setPackages] = useState<PackageItem[]>([]);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
   const [renewPkgId, setRenewPkgId] = useState<number>(0);
   const [renewPaid, setRenewPaid] = useState<string>('');
   const [renewBusy, setRenewBusy] = useState(false);
+
+  // Package barcode pay-per-session prompt state
+  const [pkgStudentName, setPkgStudentName] = useState('');
+  const [pkgSelectedStudentId, setPkgSelectedStudentId] = useState<number | null>(null);
+  const [pkgSessionPrice, setPkgSessionPrice] = useState('');
+  const [pkgBusy, setPkgBusy] = useState(false);
 
   // Undo mistaken scan
   const [confirmUndo, setConfirmUndo] = useState(false);
   const [undoBusy, setUndoBusy] = useState(false);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const pkgNameInputRef = useRef<HTMLInputElement | null>(null);
+
+  const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
 
   const loadMeta = useCallback(async () => {
     try {
       const [dash, studs, cat] = await Promise.all([
         apiRequest<{ todayAttendanceCount: number }>('/api/dashboard'),
         apiRequest<Student[]>('/api/students'),
-        apiRequest<{ packages: PackageItem[] }>('/api/catalog'),
+        apiRequest<{ packages: PackageItem[]; subjects: Subject[] }>('/api/catalog'),
       ]);
       setTodayCount(dash.todayAttendanceCount);
       setStudents(studs);
       setPackages(cat.packages);
+      setSubjects(cat.subjects);
     } catch {
       // keep existing state when offline
     }
@@ -83,19 +103,56 @@ export function ScannerPage({
 
   // Keep barcode input focused whenever modals are closed
   useEffect(() => {
+    if (outcome?.status === 'package_session_prompt') {
+      setPkgStudentName('');
+      setPkgSelectedStudentId(null);
+      setPkgSessionPrice(String(outcome.defaultSessionPrice));
+      setTimeout(() => pkgNameInputRef.current?.focus(), 40);
+      return;
+    }
     if (!renewTarget && outcome?.status !== 'choose_subject') {
       inputRef.current?.focus();
     }
   }, [renewTarget, outcome]);
+
+  const openPackagePromptLocally = useCallback(
+    (pkg: PackageItem): boolean => {
+      const subj = subjectMap.get(pkg.subjectId);
+      if (!subj) return false;
+      setOutcome({
+        status: 'package_session_prompt',
+        pkg,
+        subject: subj,
+        defaultSessionPrice: calculateSessionValue(pkg.price, pkg.sessionsCount),
+      });
+      setBarcodeInput('');
+      return true;
+    },
+    [subjectMap]
+  );
 
   const executeScan = async (payload: {
     barcode?: string;
     studentId?: number;
     subscriptionId?: number;
   }) => {
+    const cleanBarcode = payload.barcode?.trim();
+    const matchedPkg = cleanBarcode
+      ? packages.find((p) => p.barcode === cleanBarcode)
+      : undefined;
+
     const mutationId = crypto.randomUUID();
 
+    const matchedStudent = payload.studentId
+      ? students.find((s) => s.id === payload.studentId)
+      : cleanBarcode
+      ? students.find((s) => s.cards.includes(cleanBarcode))
+      : undefined;
+
     if (isOffline || !navigator.onLine) {
+      if (matchedPkg && openPackagePromptLocally(matchedPkg)) {
+        return;
+      }
       enqueueOfflineScan({
         clientMutationId: mutationId,
         ...payload,
@@ -103,7 +160,12 @@ export function ScannerPage({
       });
       onOfflineQueueChange();
       setBarcodeInput('');
-      notify('success', 'تم حفظ عملية المسح محلياً وسيتم إرسالها تلقائيا عند عودة الاتصال');
+      notify(
+        'success',
+        matchedStudent
+          ? `تم تسجيل (${matchedStudent.fullName}) محلياً دون إنترنت — سيُرسل تلقائياً`
+          : 'تم حفظ عملية المسح محلياً وسيتم إرسالها تلقائيا عند عودة الاتصال'
+      );
       inputRef.current?.focus();
       return;
     }
@@ -120,14 +182,23 @@ export function ScannerPage({
         await loadMeta();
       }
     } catch (err) {
-      if (!navigator.onLine) {
+      if (isNetworkError(err)) {
+        if (matchedPkg && openPackagePromptLocally(matchedPkg)) {
+          return;
+        }
         enqueueOfflineScan({
           clientMutationId: mutationId,
           ...payload,
           queuedAt: new Date().toISOString(),
         });
         onOfflineQueueChange();
-        notify('success', 'انقطع الاتصال — حُفظت العملية في الطابور المحلي');
+        setBarcodeInput('');
+        notify(
+          'success',
+          matchedStudent
+            ? `انقطع الاتصال — حُفظ حضور (${matchedStudent.fullName}) محلياً`
+            : 'انقطع الاتصال — حُفظت العملية في الطابور المحلي'
+        );
       } else {
         notify('error', err instanceof Error ? err.message : 'تعذر قراءة البطاقة');
       }
@@ -142,6 +213,84 @@ export function ScannerPage({
     if (!code) return;
     executeScan({ barcode: code });
   };
+
+  const handleConfirmPackageSession = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (outcome?.status !== 'package_session_prompt') return;
+    const cleanName = pkgStudentName.trim();
+    const amountNum = Number(pkgSessionPrice);
+    if (!cleanName) {
+      notify('error', 'أدخل اسم التلميذ لتسجيل الحصة');
+      return;
+    }
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
+      notify('error', 'مبلغ الحصة يجب أن يكون أكبر من 0');
+      return;
+    }
+
+    const mutationId = crypto.randomUUID();
+    const body = {
+      packageId: outcome.pkg.id,
+      studentName: cleanName,
+      studentId: pkgSelectedStudentId,
+      amount: amountNum,
+      clientMutationId: mutationId,
+    };
+
+    if (isOffline || !navigator.onLine) {
+      enqueueOfflineMutation({
+        id: mutationId,
+        path: '/api/scan/package-session',
+        method: 'POST',
+        body,
+        label: `حصة فردية (${cleanName})`,
+        queuedAt: new Date().toISOString(),
+      });
+      onOfflineQueueChange();
+      setOutcome(null);
+      notify('success', `تم حفظ حصة (${cleanName}) بمبلغ ${amountNum} دج محلياً — ستُرسل تلقائياً`);
+      setTimeout(() => inputRef.current?.focus(), 30);
+      return;
+    }
+
+    setPkgBusy(true);
+    try {
+      const res = await apiRequest<Extract<ScanOutcome, { status: 'package_session_success' }>>(
+        '/api/scan/package-session',
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        }
+      );
+      setOutcome(res);
+      notify('success', `تم تسجيل حضور ودفع حصة (${res.studentName}) بنجاح`);
+      await loadMeta();
+    } catch (err) {
+      if (isNetworkError(err)) {
+        enqueueOfflineMutation({
+          id: mutationId,
+          path: '/api/scan/package-session',
+          method: 'POST',
+          body,
+          label: `حصة فردية (${cleanName})`,
+          queuedAt: new Date().toISOString(),
+        });
+        onOfflineQueueChange();
+        setOutcome(null);
+        notify('success', `انقطع الاتصال — حُفظت حصة (${cleanName}) محلياً وستُرسل تلقائياً`);
+      } else {
+        notify('error', err instanceof Error ? err.message : 'تعذر تسجيل الحصة');
+      }
+    } finally {
+      setPkgBusy(false);
+    }
+  };
+
+  const pkgMatchingStudents = useMemo(() => {
+    const q = pkgStudentName.trim().toLowerCase();
+    if (!q) return [];
+    return students.filter((s) => s.fullName.toLowerCase().includes(q)).slice(0, 6);
+  }, [students, pkgStudentName]);
 
   const matchingStudents = useMemo(() => {
     const q = nameQuery.trim().toLowerCase();
@@ -197,13 +346,18 @@ export function ScannerPage({
   };
 
   const handleUndoCurrentScan = async () => {
-    if (outcome?.status !== 'success') return;
+    if (outcome?.status !== 'success' && outcome?.status !== 'package_session_success') return;
     setUndoBusy(true);
     try {
       await apiRequest(`/api/attendances/${outcome.attendance.id}/undo`, {
         method: 'POST',
       });
-      notify('success', 'تم التراجع عن تسجيل الدخول وإرجاع الحصة للرصيد');
+      notify(
+        'success',
+        outcome.status === 'package_session_success'
+          ? 'تم التراجع عن الحصة وحذفها من المداخيل'
+          : 'تم التراجع عن تسجيل الدخول وإرجاع الحصة للرصيد'
+      );
       resetForNextScan();
       await loadMeta();
     } catch (err) {
@@ -231,7 +385,7 @@ export function ScannerPage({
           <div>
             <h1 className="font-display text-2xl md:text-3xl font-bold">ماسح الحضور</h1>
             <p className="text-sm text-blue-100 mt-1">
-              امسح البطاقة فقط — البرنامج يتعرف على التلميذ والمادة حسب جدول الأقسام
+              امسح بطاقة التلميذ أو باركود الباقة (للدفع بالحصة) — يعمل تلقائياً وبسرعة
             </p>
           </div>
           <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-xl px-4 py-2.5 text-center shrink-0">
@@ -265,7 +419,7 @@ export function ScannerPage({
                 autoFocus
                 value={barcodeInput}
                 onChange={(e) => setBarcodeInput(e.target.value)}
-                placeholder="امسح البطاقة هنا أو أدخل الرقم ثم اضغط Enter"
+                placeholder="امسح بطاقة التلميذ أو باركود الباقة هنا ثم اضغط Enter"
                 className="w-full pr-12 pl-4 py-4 rounded-xl border-2 border-blue-400 bg-blue-50/40 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 text-xl font-bold text-center tabular-nums"
               />
             </div>
@@ -279,205 +433,295 @@ export function ScannerPage({
           </div>
         </form>
 
-        {/* Big 4-State Result Window */}
-        {outcome && outcome.status !== 'choose_subject' && (
-          <div className="mt-6">
-            {outcome.status === 'success' && (
-              <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-50 p-6 space-y-4">
-                <div className="flex items-center gap-3 text-emerald-900">
-                  <CheckCircle2 className="w-9 h-9 text-emerald-600 shrink-0" />
-                  <div>
-                    <h2 className="font-display text-2xl font-bold">تم تسجيل الحضور</h2>
-                    <div className="text-sm text-emerald-800">
-                      الحضور والرسالة محفوظان على الجهاز
+        {/* Result Window */}
+        {outcome &&
+          outcome.status !== 'choose_subject' &&
+          outcome.status !== 'package_session_prompt' && (
+            <div className="mt-6">
+              {outcome.status === 'success' && (
+                <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-50 p-6 space-y-4">
+                  <div className="flex items-center gap-3 text-emerald-900">
+                    <CheckCircle2 className="w-9 h-9 text-emerald-600 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">تم تسجيل الحضور</h2>
+                      <div className="text-sm text-emerald-800">
+                        الحضور والرسالة محفوظان على الجهاز
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white/80 rounded-xl p-4 border border-emerald-200">
-                  <div>
-                    <div className="text-xs text-slate-500">التلميذ</div>
-                    <div className="font-bold text-slate-900">{outcome.student.fullName}</div>
-                  </div>
-                  <div>
-                    <div className="text-xs text-slate-500">المادة</div>
-                    <div className="font-bold text-slate-900">
-                      {outcome.subscription.subjectName}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white/80 rounded-xl p-4 border border-emerald-200">
+                    <div>
+                      <div className="text-xs text-slate-500">التلميذ</div>
+                      <div className="font-bold text-slate-900">{outcome.student.fullName}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">المادة</div>
+                      <div className="font-bold text-slate-900">
+                        {outcome.subscription.subjectName}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">الوقت</div>
+                      <div className="font-bold text-slate-900 tabular-nums">
+                        {formatArabicDateTime(outcome.attendance.attendedAt)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">الحصص المتبقية</div>
+                      <div className="font-bold text-blue-700 text-lg tabular-nums">
+                        {outcome.subscription.remainingSessions} من{' '}
+                        {outcome.subscription.totalSessions}
+                      </div>
                     </div>
                   </div>
-                  <div>
-                    <div className="text-xs text-slate-500">الوقت</div>
-                    <div className="font-bold text-slate-900 tabular-nums">
-                      {formatArabicDateTime(outcome.attendance.attendedAt)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-xs text-slate-500">الحصص المتبقية</div>
-                    <div className="font-bold text-blue-700 text-lg tabular-nums">
-                      {outcome.subscription.remainingSessions} من{' '}
-                      {outcome.subscription.totalSessions}
-                    </div>
-                  </div>
-                </div>
 
-                {outcome.creditRemaining > 0 && (
-                  <div className="rounded-xl bg-red-100 border border-red-300 px-4 py-3 text-red-900 font-bold text-sm flex items-center gap-2">
-                    <AlertTriangle className="w-5 h-5 text-red-700 shrink-0" />
-                    <span className="tabular-nums">
-                      تنبيه: يوجد دين (كريدي) بقيمة {outcome.creditRemaining} دج
-                    </span>
-                  </div>
-                )}
-
-                <div className="flex flex-wrap gap-3 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => onOpenStudentProfile(outcome.student.id)}
-                    className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold text-sm flex items-center gap-2"
-                  >
-                    <User className="w-4 h-4" />
-                    <span>ملف التلميذ</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const url = buildWhatsAppDesktopUrl(
-                        outcome.student.parentPhone,
-                        outcome.message.body
-                      );
-                      openWhatsAppProtocol(url);
-                      apiRequest(`/api/messages/${outcome.message.id}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({ status: 'opened' }),
-                      }).catch(() => {});
-                    }}
-                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
-                  >
-                    <MessageCircle className="w-4 h-4" />
-                    <span>إرسال رسالة للولي</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={resetForNextScan}
-                    className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
-                  >
-                    متابعة المسح
-                  </button>
-                  {confirmUndo ? (
-                    <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
-                      <span className="text-xs font-bold text-red-800">تأكيد التراجع؟</span>
-                      <button
-                        type="button"
-                        disabled={undoBusy}
-                        onClick={handleUndoCurrentScan}
-                        className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
-                      >
-                        {undoBusy ? 'جارٍ التراجع…' : 'نعم، تراجع'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setConfirmUndo(false)}
-                        className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
-                      >
-                        لا
-                      </button>
+                  {outcome.creditRemaining > 0 && (
+                    <div className="rounded-xl bg-red-100 border border-red-300 px-4 py-3 text-red-900 font-bold text-sm flex items-center gap-2">
+                      <AlertTriangle className="w-5 h-5 text-red-700 shrink-0" />
+                      <span className="tabular-nums">
+                        تنبيه: يوجد دين (كريدي) بقيمة {outcome.creditRemaining} دج
+                      </span>
                     </div>
-                  ) : (
+                  )}
+
+                  <div className="flex flex-wrap gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={() => setConfirmUndo(true)}
-                      className="px-4 py-2.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-700 font-semibold text-sm flex items-center gap-2"
+                      onClick={() => onOpenStudentProfile(outcome.student.id)}
+                      className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold text-sm flex items-center gap-2"
                     >
-                      <Undo2 className="w-4 h-4" />
-                      <span>تراجع عن الدخول</span>
+                      <User className="w-4 h-4" />
+                      <span>ملف التلميذ</span>
                     </button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {outcome.status === 'depleted' && (
-              <div className="rounded-2xl border-2 border-red-400 bg-red-50 p-6 space-y-4">
-                <div className="flex items-center gap-3 text-red-900">
-                  <XCircle className="w-9 h-9 text-red-600 shrink-0" />
-                  <div>
-                    <h2 className="font-display text-2xl font-bold">انتهى رصيد الحصص</h2>
-                    <p className="text-sm text-red-800">{outcome.student.fullName}</p>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  {outcome.subscriptions.map((sub) => (
-                    <div
-                      key={sub.id}
-                      className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl p-3.5 border border-red-200"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = buildWhatsAppDesktopUrl(
+                          outcome.student.parentPhone,
+                          outcome.message.body
+                        );
+                        openWhatsAppProtocol(url);
+                        apiRequest(`/api/messages/${outcome.message.id}`, {
+                          method: 'PATCH',
+                          body: JSON.stringify({ status: 'opened' }),
+                        }).catch(() => {});
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
                     >
-                      <div className="text-sm font-bold text-slate-900">
-                        {sub.subjectName} — المتبقي: 0 / {sub.totalSessions}
+                      <MessageCircle className="w-4 h-4" />
+                      <span>إرسال رسالة للولي</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetForNextScan}
+                      className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+                    >
+                      متابعة المسح
+                    </button>
+                    {confirmUndo ? (
+                      <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
+                        <span className="text-xs font-bold text-red-800">تأكيد التراجع؟</span>
+                        <button
+                          type="button"
+                          disabled={undoBusy}
+                          onClick={handleUndoCurrentScan}
+                          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {undoBusy ? 'جارٍ التراجع…' : 'نعم، تراجع'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndo(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                        >
+                          لا
+                        </button>
                       </div>
+                    ) : (
                       <button
                         type="button"
-                        onClick={() => openRenewModal(sub)}
-                        className="px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-xs flex items-center gap-1.5"
+                        onClick={() => setConfirmUndo(true)}
+                        className="px-4 py-2.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-700 font-semibold text-sm flex items-center gap-2"
                       >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>تجديد الاشتراك</span>
+                        <Undo2 className="w-4 h-4" />
+                        <span>تراجع عن الدخول</span>
                       </button>
-                    </div>
-                  ))}
+                    )}
+                  </div>
                 </div>
+              )}
 
-                <div className="flex flex-wrap gap-3">
-                  <button
-                    type="button"
-                    onClick={() => onOpenStudentProfile(outcome.student.id)}
-                    className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-800 font-semibold text-sm"
-                  >
-                    ملف التلميذ
-                  </button>
+              {outcome.status === 'package_session_success' && (
+                <div className="rounded-2xl border-2 border-emerald-400 bg-emerald-50 p-6 space-y-4">
+                  <div className="flex items-center gap-3 text-emerald-900">
+                    <Banknote className="w-9 h-9 text-emerald-600 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">تم تسجيل حصة (دفع فردي)</h2>
+                      <div className="text-sm text-emerald-800">
+                        أُضيف المبلغ والحضور مباشرة إلى أرباح اليوم وإحصائيات الساعتين
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white/80 rounded-xl p-4 border border-emerald-200">
+                    <div>
+                      <div className="text-xs text-slate-500">التلميذ</div>
+                      <div className="font-bold text-slate-900">{outcome.studentName}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">المادة والباقة</div>
+                      <div className="font-bold text-slate-900">
+                        {outcome.subject.name} — {outcome.pkg.name}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">المبلغ المدفوع</div>
+                      <div className="font-bold text-emerald-700 text-lg tabular-nums">
+                        {outcome.amount.toLocaleString('fr-DZ')} دج
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">الوقت</div>
+                      <div className="font-bold text-slate-900 tabular-nums">
+                        {formatArabicDateTime(outcome.attendance.attendedAt)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-3 pt-1">
+                    {outcome.studentId && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenStudentProfile(outcome.studentId!)}
+                        className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-800 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <User className="w-4 h-4" />
+                        <span>ملف التلميذ</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={resetForNextScan}
+                      className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+                    >
+                      متابعة المسح
+                    </button>
+                    {confirmUndo ? (
+                      <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
+                        <span className="text-xs font-bold text-red-800">تأكيد التراجع؟</span>
+                        <button
+                          type="button"
+                          disabled={undoBusy}
+                          onClick={handleUndoCurrentScan}
+                          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {undoBusy ? 'جارٍ التراجع…' : 'نعم، تراجع'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndo(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                        >
+                          لا
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUndo(true)}
+                        className="px-4 py-2.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-700 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                        <span>تراجع عن الدخول</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {outcome.status === 'depleted' && (
+                <div className="rounded-2xl border-2 border-red-400 bg-red-50 p-6 space-y-4">
+                  <div className="flex items-center gap-3 text-red-900">
+                    <XCircle className="w-9 h-9 text-red-600 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">انتهى رصيد الحصص</h2>
+                      <p className="text-sm text-red-800">{outcome.student.fullName}</p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    {outcome.subscriptions.map((sub) => (
+                      <div
+                        key={sub.id}
+                        className="flex flex-wrap items-center justify-between gap-3 bg-white rounded-xl p-3.5 border border-red-200"
+                      >
+                        <div className="text-sm font-bold text-slate-900">
+                          {sub.subjectName} — المتبقي: 0 / {sub.totalSessions}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openRenewModal(sub)}
+                          className="px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-xs flex items-center gap-1.5"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>تجديد الاشتراك</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap gap-3">
+                    <button
+                      type="button"
+                      onClick={() => onOpenStudentProfile(outcome.student.id)}
+                      className="px-4 py-2.5 rounded-xl bg-white border border-slate-200 text-slate-800 font-semibold text-sm"
+                    >
+                      ملف التلميذ
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetForNextScan}
+                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-semibold text-sm"
+                    >
+                      متابعة المسح
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {outcome.status === 'not_enrolled' && (
+                <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-6 space-y-3">
+                  <h2 className="font-display text-xl font-bold text-amber-950">
+                    غير مسجل في هذه المادة
+                  </h2>
                   <button
                     type="button"
                     onClick={resetForNextScan}
-                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white font-semibold text-sm"
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm"
                   >
                     متابعة المسح
                   </button>
                 </div>
-              </div>
-            )}
+              )}
 
-            {outcome.status === 'not_enrolled' && (
-              <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-6 space-y-3">
-                <h2 className="font-display text-xl font-bold text-amber-950">
-                  غير مسجل في هذه المادة
-                </h2>
-                <button
-                  type="button"
-                  onClick={resetForNextScan}
-                  className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm"
-                >
-                  متابعة المسح
-                </button>
-              </div>
-            )}
-
-            {outcome.status === 'unknown_card' && (
-              <div className="rounded-2xl border-2 border-red-300 bg-red-50 p-6 space-y-3">
-                <h2 className="font-display text-xl font-bold text-red-900">بطاقة غير معروفة</h2>
-                <p className="text-sm text-red-800">
-                  هذه البطاقة غير مرتبطة بأي تلميذ في النظام.
-                </p>
-                <button
-                  type="button"
-                  onClick={resetForNextScan}
-                  className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-semibold text-sm"
-                >
-                  متابعة المسح
-                </button>
-              </div>
-            )}
-          </div>
-        )}
+              {outcome.status === 'unknown_card' && (
+                <div className="rounded-2xl border-2 border-red-300 bg-red-50 p-6 space-y-3">
+                  <h2 className="font-display text-xl font-bold text-red-900">بطاقة غير معروفة</h2>
+                  <p className="text-sm text-red-800">
+                    هذه البطاقة غير مرتبطة بأي تلميذ أو باقة في النظام.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={resetForNextScan}
+                    className="px-4 py-2 rounded-xl bg-red-700 hover:bg-red-800 text-white font-semibold text-sm"
+                  >
+                    متابعة المسح
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
       </section>
 
       {/* Scan Without Card */}
@@ -515,6 +759,110 @@ export function ScannerPage({
           </div>
         )}
       </section>
+
+      {/* Package Barcode Pay-Per-Session Prompt Modal */}
+      {outcome?.status === 'package_session_prompt' && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmPackageSession}
+            className="bg-white rounded-2xl border border-blue-200 max-w-md w-full p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                <Package className="w-6 h-6" />
+              </div>
+              <div>
+                <h2 className="font-display text-xl font-bold text-slate-900">
+                  دفع بالحصة — باركود الباقة
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {outcome.subject.name} ({outcome.subject.level}) · {outcome.pkg.name}
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-blue-50/70 border border-blue-100 rounded-xl px-3.5 py-2.5 text-xs font-semibold text-blue-900">
+              الأستاذ: {outcome.subject.teacherName || '—'} · بدون اشتراك شهري
+            </div>
+
+            <div>
+              <label
+                htmlFor="pkg-session-student-name"
+                className="block text-sm font-bold text-slate-800 mb-1.5"
+              >
+                أدخل اسم التلميذ
+              </label>
+              <input
+                ref={pkgNameInputRef}
+                id="pkg-session-student-name"
+                type="text"
+                autoFocus
+                required
+                value={pkgStudentName}
+                onChange={(e) => {
+                  setPkgStudentName(e.target.value);
+                  setPkgSelectedStudentId(null);
+                }}
+                placeholder="الاسم واللقب (مسجل أو تلميذ جديد)"
+                className="w-full px-3.5 py-3 rounded-xl border-2 border-blue-300 focus:border-blue-600 focus:outline-none text-sm font-bold"
+              />
+              {pkgMatchingStudents.length > 0 && !pkgSelectedStudentId && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {pkgMatchingStudents.map((st) => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => {
+                        setPkgStudentName(st.fullName);
+                        setPkgSelectedStudentId(st.id);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-semibold"
+                    >
+                      {st.fullName} ({st.level})
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <label
+                htmlFor="pkg-session-price"
+                className="block text-xs font-semibold text-slate-700 mb-1"
+              >
+                سعر الحصة الواحدة (دج)
+              </label>
+              <input
+                id="pkg-session-price"
+                type="number"
+                min={1}
+                step="any"
+                required
+                value={pkgSessionPrice}
+                onChange={(e) => setPkgSessionPrice(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-blue-200 text-sm font-bold tabular-nums"
+              />
+            </div>
+
+            <div className="flex gap-2 pt-2">
+              <button
+                type="submit"
+                disabled={pkgBusy}
+                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm disabled:opacity-50"
+              >
+                {pkgBusy ? 'جارٍ التسجيل…' : 'تسجيل الحصة والمدخول'}
+              </button>
+              <button
+                type="button"
+                onClick={resetForNextScan}
+                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-700 font-semibold text-sm"
+              >
+                إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Choose Subject Modal */}
       {outcome?.status === 'choose_subject' && (

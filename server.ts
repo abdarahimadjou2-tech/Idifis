@@ -235,6 +235,20 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.get('/api/payments/two-hours', requireAuth, (req, res) => {
+    try {
+      const dateParam = typeof req.query.date === 'string' ? req.query.date : undefined;
+      const slotStartIso = typeof req.query.slotStartIso === 'string' ? req.query.slotStartIso : undefined;
+      if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
+        return;
+      }
+      res.json(store.getTwoHourPaymentsSummary(dateParam, slotStartIso));
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.get('/api/catalog', requireAuth, (_req, res) => {
     try {
       res.json({
@@ -301,6 +315,29 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.post('/api/scan/package-session', requireAuth, (req, res) => {
+    try {
+      const { packageId, studentName, studentId, amount, clientMutationId } = (req.body || {}) as {
+        packageId: number;
+        studentName: string;
+        studentId?: number | null;
+        amount?: number;
+        clientMutationId?: string;
+      };
+      const outcome = store.recordPackageSession({
+        packageId: Number(packageId),
+        studentName: String(studentName ?? ''),
+        studentId: studentId !== undefined && studentId !== null ? Number(studentId) : null,
+        amount: amount !== undefined && amount !== null ? Number(amount) : undefined,
+        clientMutationId,
+      });
+      broadcastDataChanged('attendance');
+      res.json(outcome);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.post('/api/subscriptions/:id/renew', requireAuth, (req, res) => {
     try {
       const { packageId, paidAmount } = req.body as { packageId: number; paidAmount: number };
@@ -311,6 +348,20 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       });
       broadcastDataChanged('subscriptions');
       res.json(sub);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/subscriptions/:id/cancel', requireAuth, (req, res) => {
+    try {
+      const { refundAmount } = (req.body || {}) as { refundAmount?: number };
+      const result = store.cancelSubscriptionWithRefund(
+        Number(req.params.id),
+        refundAmount !== undefined && refundAmount !== null ? Number(refundAmount) : undefined
+      );
+      broadcastDataChanged('subscriptions');
+      res.json(result);
     } catch (err) {
       handleErr(res, err);
     }
@@ -558,31 +609,51 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.get('/api/barcodes/stats', requireAuth, (_req, res) => {
+    try {
+      res.json(store.getBarcodeRegistryStats());
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.post('/api/barcodes/generate', requireAuth, (req, res) => {
     try {
       const count = Number((req.body as { count?: number }).count ?? 8);
       const codes = store.generateNewBarcodes(count);
-      res.json({ barcodes: codes });
+      res.json({ barcodes: codes, stats: store.getBarcodeRegistryStats() });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/barcodes/mark-printed', requireAuth, (req, res) => {
+    try {
+      const { barcodes } = (req.body || {}) as { barcodes?: string[] };
+      const result = store.markBarcodesPrinted(Array.isArray(barcodes) ? barcodes : []);
+      res.json({ ...result, stats: store.getBarcodeRegistryStats() });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.get('/api/finance/daily', requireAuth, (req, res) => {
+    try {
+      const dateParam =
+        (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
+      const slotStartIso =
+        typeof req.query.slotStartIso === 'string' ? req.query.slotStartIso : undefined;
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
+        return;
+      }
+      res.json(store.getDailyRevenue(dateParam, slotStartIso));
     } catch (err) {
       handleErr(res, err);
     }
   });
 
   // ==================== DIRECTOR-ONLY ROUTES ====================
-
-  app.get('/api/finance/daily', requireAuth, requireDirector, (req, res) => {
-    try {
-      const dateParam =
-        (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
-        res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
-        return;
-      }
-      res.json(store.getDailyRevenue(dateParam));
-    } catch (err) {
-      handleErr(res, err);
-    }
-  });
 
   app.get('/api/admin/overview', requireAuth, requireDirector, (_req, res) => {
     try {

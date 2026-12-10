@@ -7,7 +7,10 @@ import {
   apiRequest,
   getBaseUrl,
   getObserverDeviceConfig,
+  getOfflineMutations,
   getOfflineQueue,
+  getTotalOfflineQueueCount,
+  removeOfflineMutation,
   removeOfflineScan,
   saveObserverDeviceConfig,
   setAuthToken,
@@ -39,7 +42,7 @@ export default function App() {
   const [selectedTeacherId, setSelectedTeacherId] = useState<number | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [pendingMessagesCount, setPendingMessagesCount] = useState(0);
-  const [offlineQueueCount, setOfflineQueueCount] = useState(() => getOfflineQueue().length);
+  const [offlineQueueCount, setOfflineQueueCount] = useState(() => getTotalOfflineQueueCount());
   const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -87,11 +90,14 @@ export default function App() {
     loadAuthStatus();
   }, [loadAuthStatus]);
 
-  // Flush offline queued scans automatically when back online
+  // Flush offline queued scans and mutations automatically when back online
   const flushOfflineQueue = useCallback(async () => {
     const queue = getOfflineQueue();
-    setOfflineQueueCount(queue.length);
-    if (queue.length === 0 || !currentUser || !navigator.onLine) return;
+    const mutations = getOfflineMutations();
+    setOfflineQueueCount(queue.length + mutations.length);
+    if ((queue.length === 0 && mutations.length === 0) || !currentUser || !navigator.onLine) {
+      return;
+    }
 
     let synced = 0;
     for (const item of queue) {
@@ -111,10 +117,24 @@ export default function App() {
         break;
       }
     }
-    const remaining = getOfflineQueue().length;
+
+    for (const mut of mutations) {
+      try {
+        await apiRequest(mut.path, {
+          method: mut.method,
+          body: JSON.stringify(mut.body),
+        });
+        removeOfflineMutation(mut.id);
+        synced += 1;
+      } catch {
+        break;
+      }
+    }
+
+    const remaining = getTotalOfflineQueueCount();
     setOfflineQueueCount(remaining);
     if (synced > 0) {
-      notify('success', `تمت مزامنة ${synced} عملية حضور محفوظة بنجاح`);
+      notify('success', `تمت مزامنة ${synced} عملية محفوظة محلياً بنجاح`);
       setRefreshTick((t) => t + 1);
     }
   }, [currentUser, notify]);
@@ -247,8 +267,7 @@ export default function App() {
   }
 
   const isObserverBlocked =
-    currentUser.role !== 'director' &&
-    (activePage === 'daily_revenue' || activePage === 'admin_finance');
+    currentUser.role !== 'director' && activePage === 'admin_finance';
 
   return (
     <>
@@ -298,7 +317,7 @@ export default function App() {
           <ScannerPage
             refreshTick={refreshTick}
             isOffline={isOffline}
-            onOfflineQueueChange={() => setOfflineQueueCount(getOfflineQueue().length)}
+            onOfflineQueueChange={() => setOfflineQueueCount(getTotalOfflineQueueCount())}
             onOpenStudentProfile={(id) => {
               setSelectedStudentId(id);
               navigateTo('student_profile');
@@ -316,9 +335,20 @@ export default function App() {
             notify={notify}
           />
         ) : activePage === 'notes' ? (
-          <NotesPage user={currentUser} refreshTick={refreshTick} notify={notify} />
+          <NotesPage
+            user={currentUser}
+            refreshTick={refreshTick}
+            isOffline={isOffline}
+            onOfflineQueueChange={() => setOfflineQueueCount(getTotalOfflineQueueCount())}
+            notify={notify}
+          />
         ) : activePage === 'credits' ? (
-          <CreditsPage refreshTick={refreshTick} notify={notify} />
+          <CreditsPage
+            refreshTick={refreshTick}
+            isOffline={isOffline}
+            onOfflineQueueChange={() => setOfflineQueueCount(getTotalOfflineQueueCount())}
+            notify={notify}
+          />
         ) : activePage === 'teachers' ? (
           <TeachersPage
             refreshTick={refreshTick}

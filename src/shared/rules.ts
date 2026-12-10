@@ -64,6 +64,14 @@ export function generateEan13(sequenceNumber: number): string {
   return `${base12}${computeEan13CheckDigit(base12)}`;
 }
 
+export function generatePackageEan13(packageId: number): string {
+  if (!Number.isInteger(packageId) || packageId < 1 || packageId > 999999999) {
+    throw new Error('Invalid package barcode sequence number');
+  }
+  const base12 = `201${String(packageId).padStart(9, '0')}`;
+  return `${base12}${computeEan13CheckDigit(base12)}`;
+}
+
 export function isValidEan13(barcode: string): boolean {
   if (!/^\d{13}$/.test(barcode)) return false;
   const expected = computeEan13CheckDigit(barcode.slice(0, 12));
@@ -88,21 +96,52 @@ export function calculateTeacherShare(sessionValue: number, percentage: number):
   return Math.round(sessionValue * (percentage / 100) * 100) / 100;
 }
 
-export function canRenewSubscription(existingForSubject: Pick<Subscription, 'remainingSessions'>[]): boolean {
-  return existingForSubject.every((s) => s.remainingSessions <= 0);
+export function calculateSubscriptionCancelRefund(params: {
+  price: number;
+  paidAmount: number;
+  totalSessions: number;
+  remainingSessions: number;
+}): {
+  usedSessions: number;
+  sessionValue: number;
+  deductedAmount: number;
+  refundAmount: number;
+  netPaidAfterRefund: number;
+} {
+  const usedSessions = Math.max(0, params.totalSessions - params.remainingSessions);
+  const sessionValue = calculateSessionValue(params.price, params.totalSessions);
+  const deductedAmount = Math.round(usedSessions * sessionValue * 100) / 100;
+  const refundAmount = Math.max(0, Math.round((params.paidAmount - deductedAmount) * 100) / 100);
+  const netPaidAfterRefund = Math.max(0, Math.round((params.paidAmount - refundAmount) * 100) / 100);
+  return {
+    usedSessions,
+    sessionValue,
+    deductedAmount,
+    refundAmount,
+    netPaidAfterRefund,
+  };
+}
+
+export function canRenewSubscription(
+  existingForSubject: Pick<Subscription, 'remainingSessions' | 'status'>[]
+): boolean {
+  return existingForSubject.every((s) => s.status === 'cancelled' || s.remainingSessions <= 0);
 }
 
 export function validateCardAssignment(
   existingCardOwnerId: number | null,
   targetStudentId: number | null,
-  existingActiveSubscriptionsForCard: Pick<Subscription, 'subjectId' | 'remainingSessions'>[],
+  existingActiveSubscriptionsForCard: Pick<
+    Subscription,
+    'subjectId' | 'remainingSessions' | 'status'
+  >[],
   newSubjectId: number
 ): { ok: true } | { ok: false; error: string } {
   if (existingCardOwnerId !== null && targetStudentId !== existingCardOwnerId) {
     return { ok: false, error: 'هذه البطاقة مرتبطة مسبقا بتلميذ آخر' };
   }
   const hasActiveSameSubject = existingActiveSubscriptionsForCard.some(
-    (s) => s.subjectId === newSubjectId && s.remainingSessions > 0
+    (s) => s.subjectId === newSubjectId && s.remainingSessions > 0 && s.status !== 'cancelled'
   );
   if (hasActiveSameSubject) {
     return { ok: false, error: 'يوجد اشتراك نشط بالفعل لهذه المادة على نفس البطاقة' };
@@ -135,13 +174,14 @@ export function resolveSubscriptionForScan(
   | { kind: 'choose'; options: Subscription[] }
   | { kind: 'depleted'; subscriptions: Subscription[] }
   | { kind: 'none' } {
-  if (subscriptionsOnCard.length === 0) {
+  const nonCancelled = subscriptionsOnCard.filter((s) => s.status !== 'cancelled');
+  if (nonCancelled.length === 0) {
     return { kind: 'none' };
   }
 
-  const active = subscriptionsOnCard.filter((s) => s.remainingSessions > 0);
+  const active = nonCancelled.filter((s) => s.remainingSessions > 0);
   if (active.length === 0) {
-    return { kind: 'depleted', subscriptions: subscriptionsOnCard };
+    return { kind: 'depleted', subscriptions: nonCancelled };
   }
   if (active.length === 1) {
     return { kind: 'auto', subscription: active[0] };
@@ -316,6 +356,26 @@ export function formatTwoHourPeriodLabel(dateInput: Date | string = new Date()):
   const endHour = (startHour + 2) % 24;
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(startHour)}:00 - ${pad(endHour)}:00`;
+}
+
+export function getTwoHourWindowBounds(dateInput: Date | string = new Date()): {
+  periodLabel: string;
+  dateYYYYMMDD: string;
+  startIso: string;
+  endIso: string;
+} {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : new Date(dateInput.getTime());
+  const startHour = Math.floor(d.getHours() / 2) * 2;
+  const start = new Date(d.getFullYear(), d.getMonth(), d.getDate(), startHour, 0, 0, 0);
+  const end = new Date(start.getTime() + OBSERVER_NOTE_INTERVAL_MS);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dateYYYYMMDD = `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())}`;
+  return {
+    periodLabel: formatTwoHourPeriodLabel(start),
+    dateYYYYMMDD,
+    startIso: start.toISOString(),
+    endIso: end.toISOString(),
+  };
 }
 
 export function checkObserverNoteCooldown(

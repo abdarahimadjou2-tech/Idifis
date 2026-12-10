@@ -17,6 +17,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { UserPublic } from '../shared/types';
+import { PWAInstallButton } from './PWAInstallButton';
 import { SchoolLogo } from './SchoolLogo';
 
 export type PageKey =
@@ -83,7 +84,7 @@ export function AppLayout({
     { key: 'notes', label: 'ملاحظات المراقبين', icon: ClipboardList },
     { key: 'credits', label: 'الكريدي', icon: CreditCard },
     { key: 'teachers', label: 'الأساتذة', icon: GraduationCap },
-    { key: 'daily_revenue', label: 'مداخيل اليوم', icon: BarChart3, directorOnly: true },
+    { key: 'daily_revenue', label: 'مداخيل وأرباح اليوم', icon: BarChart3 },
     { key: 'print_cards', label: 'طباعة البطاقات', icon: Printer },
     { key: 'admin_finance', label: 'الإدارة والمالية', icon: ShieldCheck, directorOnly: true },
   ];
@@ -132,7 +133,8 @@ export function AppLayout({
           </div>
         </div>
 
-        <div className="flex items-center gap-5 shrink-0">
+        <div className="flex items-center gap-4 shrink-0">
+          <PWAInstallButton />
           {pendingMessagesCount > 0 && (
             <button
               type="button"

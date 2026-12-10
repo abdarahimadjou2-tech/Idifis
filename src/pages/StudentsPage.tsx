@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Pencil, QrCode, Search, Undo2, User } from 'lucide-react';
+import { ArrowRight, Ban, Pencil, QrCode, Search, Undo2, User } from 'lucide-react';
 import { apiRequest } from '../lib/api';
-import { calculateCredit, formatArabicDateTime } from '../shared/rules';
+import {
+  calculateCredit,
+  calculateSubscriptionCancelRefund,
+  formatArabicDateTime,
+} from '../shared/rules';
 import {
   ARABIC_DAYS,
   AttendanceRecord,
@@ -113,17 +117,27 @@ export function StudentsPage({ refreshTick, onOpenProfile }: StudentsPageProps) 
 
                 <div className="mt-3 space-y-1.5">
                   {st.subscriptions.map((sub) => {
-                    const credit = calculateCredit(sub.price, sub.paidAmount);
+                    const isCancelled = sub.status === 'cancelled';
+                    const credit = isCancelled ? 0 : calculateCredit(sub.price, sub.paidAmount);
                     return (
                       <div
                         key={sub.id}
-                        className="flex items-center justify-between gap-2 text-xs bg-blue-50/60 px-2.5 py-1.5 rounded-lg"
+                        className={`flex items-center justify-between gap-2 text-xs px-2.5 py-1.5 rounded-lg ${
+                          isCancelled ? 'bg-red-50/70 text-red-900' : 'bg-blue-50/60'
+                        }`}
                       >
-                        <span className="font-semibold text-slate-800 truncate">
-                          {sub.subjectName} — المتبقي:{' '}
-                          <span className="tabular-nums">
-                            {sub.remainingSessions}/{sub.totalSessions}
-                          </span>
+                        <span className="font-semibold truncate">
+                          {sub.subjectName} —{' '}
+                          {isCancelled ? (
+                            <span className="text-red-700 font-bold">ملغى</span>
+                          ) : (
+                            <>
+                              المتبقي:{' '}
+                              <span className="tabular-nums">
+                                {sub.remainingSessions}/{sub.totalSessions}
+                              </span>
+                            </>
+                          )}
                         </span>
                         {credit > 0 && (
                           <span className="px-2 py-0.5 rounded-md bg-red-100 text-red-700 font-bold shrink-0 tabular-nums">
@@ -190,6 +204,11 @@ export function StudentProfilePage({
   const [editAttSubId, setEditAttSubId] = useState<number>(0);
   const [attSaveBusy, setAttSaveBusy] = useState(false);
 
+  // Cancel subscription modal
+  const [cancelTarget, setCancelTarget] = useState<Subscription | null>(null);
+  const [cancelRefundInput, setCancelRefundInput] = useState('');
+  const [cancelBusy, setCancelBusy] = useState(false);
+
   // Undo attendance confirmation
   const [confirmUndoAttId, setConfirmUndoAttId] = useState<number | null>(null);
   const [undoBusyId, setUndoBusyId] = useState<number | null>(null);
@@ -218,6 +237,46 @@ export function StudentProfilePage({
     setEditGroupId(sub.groupId ? String(sub.groupId) : '');
   };
 
+  const openCancelModal = (sub: Subscription) => {
+    const calc = calculateSubscriptionCancelRefund({
+      price: sub.price,
+      paidAmount: sub.paidAmount,
+      totalSessions: sub.totalSessions,
+      remainingSessions: sub.remainingSessions,
+    });
+    setCancelTarget(sub);
+    setCancelRefundInput(String(calc.refundAmount));
+  };
+
+  const handleConfirmCancelSub = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTarget) return;
+    const refundVal = Number(cancelRefundInput);
+    if (!Number.isFinite(refundVal) || refundVal < 0 || refundVal > cancelTarget.paidAmount + 0.01) {
+      notify?.('error', `مبلغ الاسترجاع يجب أن يكون بين 0 و ${cancelTarget.paidAmount} دج`);
+      return;
+    }
+    setCancelBusy(true);
+    try {
+      await apiRequest(`/api/subscriptions/${cancelTarget.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ refundAmount: refundVal }),
+      });
+      setCancelTarget(null);
+      notify?.(
+        'success',
+        refundVal > 0
+          ? `تم إلغاء الاشتراك وتسجيل استرجاع (-${refundVal} دج) في فترة الساعتين الحالية`
+          : 'تم إلغاء الاشتراك بنجاح'
+      );
+      await loadProfile();
+    } catch (err) {
+      notify?.('error', err instanceof Error ? err.message : 'تعذر إلغاء الاشتراك');
+    } finally {
+      setCancelBusy(false);
+    }
+  };
+
   const handleSaveSubscription = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editSub) return;
@@ -242,6 +301,7 @@ export function StudentProfilePage({
   };
 
   const openEditAttModal = (att: AttendanceRecord) => {
+    if (att.subscriptionId === null) return;
     setEditAtt(att);
     setEditAttSubId(att.subscriptionId);
   };
@@ -303,9 +363,18 @@ export function StudentProfilePage({
 
   const availableSubsForAttEdit = editAtt
     ? profile.subscriptions.filter(
-        (s) => s.id === editAtt.subscriptionId || s.remainingSessions > 0
+        (s) => s.status !== 'cancelled' && (s.id === editAtt.subscriptionId || s.remainingSessions > 0)
       )
     : [];
+
+  const cancelPreview = cancelTarget
+    ? calculateSubscriptionCancelRefund({
+        price: cancelTarget.price,
+        paidAmount: cancelTarget.paidAmount,
+        totalSessions: cancelTarget.totalSessions,
+        remainingSessions: cancelTarget.remainingSessions,
+      })
+    : null;
 
   return (
     <div className="space-y-6">
@@ -365,34 +434,71 @@ export function StudentProfilePage({
                 <th className="py-2 px-3">المادة</th>
                 <th className="py-2 px-3">الباقة</th>
                 <th className="py-2 px-3">القسم</th>
-                <th className="py-2 px-3">المتبقي / الكلي</th>
-                <th className="py-2 px-3">الكريدي</th>
-                <th className="py-2 px-3">تعديل</th>
+                <th className="py-2 px-3">الحالة / الحصص</th>
+                <th className="py-2 px-3">المدفوع / الكريدي</th>
+                <th className="py-2 px-3">إجراءات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {profile.subscriptions.map((sub) => {
-                const credit = calculateCredit(sub.price, sub.paidAmount);
+                const isCancelled = sub.status === 'cancelled';
+                const credit = isCancelled ? 0 : calculateCredit(sub.price, sub.paidAmount);
                 return (
-                  <tr key={sub.id}>
+                  <tr key={sub.id} className={isCancelled ? 'bg-red-50/40' : ''}>
                     <td className="py-2.5 px-3 font-semibold">{sub.subjectName}</td>
                     <td className="py-2.5 px-3">{sub.packageName}</td>
                     <td className="py-2.5 px-3">{sub.groupName ?? 'بدون قسم'}</td>
                     <td className="py-2.5 px-3 tabular-nums">
-                      {sub.remainingSessions} / {sub.totalSessions}
+                      {isCancelled ? (
+                        <div className="space-y-0.5">
+                          <span className="inline-block px-2 py-0.5 rounded-md bg-red-100 text-red-700 text-xs font-bold">
+                            ملغى
+                          </span>
+                          {sub.cancelledAt && (
+                            <div className="text-[11px] text-slate-500">
+                              {formatArabicDateTime(sub.cancelledAt)}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span>
+                          {sub.remainingSessions} / {sub.totalSessions}
+                        </span>
+                      )}
                     </td>
-                    <td className="py-2.5 px-3 tabular-nums font-semibold text-red-600">
-                      {credit > 0 ? `${credit} دج` : '0 دج'}
+                    <td className="py-2.5 px-3 tabular-nums">
+                      <div className="font-semibold text-emerald-700">{sub.paidAmount} دج</div>
+                      {isCancelled && (sub.refundedAmount ?? 0) > 0 ? (
+                        <div className="text-xs font-bold text-red-600">
+                          استرجاع: -{sub.refundedAmount} دج
+                        </div>
+                      ) : credit > 0 ? (
+                        <div className="text-xs font-bold text-red-600">كريدي: {credit} دج</div>
+                      ) : null}
                     </td>
                     <td className="py-2.5 px-3">
-                      <button
-                        type="button"
-                        onClick={() => openEditSubModal(sub)}
-                        className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold inline-flex items-center gap-1"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>تعديل الحصة</span>
-                      </button>
+                      {isCancelled ? (
+                        <span className="text-xs text-slate-400 font-semibold">اشتراك ملغى</span>
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditSubModal(sub)}
+                            className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>تعديل الحصة</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => openCancelModal(sub)}
+                            className="px-2.5 py-1 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold inline-flex items-center gap-1"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>إلغاء الاشتراك</span>
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -409,26 +515,43 @@ export function StudentProfilePage({
             <div className="text-sm text-slate-500 py-6 text-center">لا توجد مدفوعات</div>
           ) : (
             <div className="divide-y divide-slate-100">
-              {profile.payments.map((p) => (
-                <div key={p.id} className="py-2.5 flex items-center justify-between text-sm">
-                  <div>
-                    <div className="font-semibold text-slate-900">{p.subjectName}</div>
-                    <div className="text-xs text-slate-500">
-                      {p.type === 'credit_settlement'
-                        ? 'تسوية كريدي'
-                        : p.type === 'renewal'
-                        ? 'تجديد اشتراك'
-                        : 'دفع عند التسجيل'}
+              {profile.payments.map((p) => {
+                const isRefund = p.amount < 0 || p.type === 'refund';
+                return (
+                  <div key={p.id} className="py-2.5 flex items-center justify-between text-sm">
+                    <div>
+                      <div className="font-semibold text-slate-900">{p.subjectName}</div>
+                      <div
+                        className={`text-xs ${
+                          isRefund ? 'text-red-600 font-bold' : 'text-slate-500'
+                        }`}
+                      >
+                        {isRefund
+                          ? 'إلغاء اشتراك (استرجاع بالسالب)'
+                          : p.type === 'session_dropin'
+                          ? 'دفع بالحصة'
+                          : p.type === 'credit_settlement'
+                          ? 'تسوية كريدي'
+                          : p.type === 'renewal'
+                          ? 'تجديد اشتراك'
+                          : 'دفع عند التسجيل'}
+                      </div>
+                    </div>
+                    <div className="text-left">
+                      <div
+                        className={`font-bold tabular-nums ${
+                          isRefund ? 'text-red-600' : 'text-emerald-700'
+                        }`}
+                      >
+                        {p.amount} دج
+                      </div>
+                      <div className="text-xs text-slate-400 tabular-nums">
+                        {formatArabicDateTime(p.paidAt)}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-left">
-                    <div className="font-bold text-emerald-700 tabular-nums">{p.amount} دج</div>
-                    <div className="text-xs text-slate-400 tabular-nums">
-                      {formatArabicDateTime(p.paidAt)}
-                    </div>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -442,7 +565,14 @@ export function StudentProfilePage({
               {profile.attendances.map((a) => (
                 <div key={a.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-sm">
                   <div>
-                    <div className="font-semibold text-slate-900">{a.subjectName}</div>
+                    <div className="font-semibold text-slate-900 flex items-center gap-2">
+                      <span>{a.subjectName}</span>
+                      {a.isDropIn && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold">
+                          دفع بالحصة
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-slate-500">{a.teacherName}</div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -451,18 +581,23 @@ export function StudentProfilePage({
                     </div>
                     {a.teacherPayoutId === null ? (
                       <>
-                        {profile.subscriptions.some(
-                          (s) => s.id !== a.subscriptionId && s.remainingSessions > 0
-                        ) && (
-                          <button
-                            type="button"
-                            onClick={() => openEditAttModal(a)}
-                            className="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-[11px] font-semibold inline-flex items-center gap-1"
-                          >
-                            <Pencil className="w-3 h-3" />
-                            <span>تعديل</span>
-                          </button>
-                        )}
+                        {!a.isDropIn &&
+                          a.subscriptionId !== null &&
+                          profile.subscriptions.some(
+                            (s) =>
+                              s.status !== 'cancelled' &&
+                              s.id !== a.subscriptionId &&
+                              s.remainingSessions > 0
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => openEditAttModal(a)}
+                              className="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-800 text-[11px] font-semibold inline-flex items-center gap-1"
+                            >
+                              <Pencil className="w-3 h-3" />
+                              <span>تعديل</span>
+                            </button>
+                          )}
                         {confirmUndoAttId === a.id ? (
                           <div className="flex items-center gap-1">
                             <button
@@ -630,6 +765,96 @@ export function StudentProfilePage({
                 className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-700 font-semibold text-sm"
               >
                 إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Cancel Subscription & Negative Refund Modal */}
+      {cancelTarget && cancelPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleConfirmCancelSub}
+            className="bg-white rounded-2xl border border-red-200 max-w-md w-full p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center gap-2.5 text-red-700">
+              <Ban className="w-6 h-6 shrink-0" />
+              <h2 className="font-display text-xl font-bold text-slate-900">
+                إلغاء الاشتراك واسترجاع المتبقي
+              </h2>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5 text-xs">
+              <div className="flex justify-between">
+                <span className="text-slate-500">المادة والباقة:</span>
+                <span className="font-bold text-slate-900">
+                  {cancelTarget.subjectName} — {cancelTarget.packageName}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">الحصص المدروسة (المخصومة):</span>
+                <span className="font-bold text-slate-900 tabular-nums">
+                  {cancelPreview.usedSessions} / {cancelTarget.totalSessions} (بسعر{' '}
+                  {cancelPreview.sessionValue} دج/حصة)
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">المبلغ المدفوع:</span>
+                <span className="font-bold text-emerald-700 tabular-nums">
+                  {cancelTarget.paidAmount} دج
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-slate-500">تكلفة الحصص المدروسة:</span>
+                <span className="font-bold text-slate-900 tabular-nums">
+                  -{cancelPreview.deductedAmount} دج
+                </span>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="cancel-refund-amount"
+                className="block text-sm font-bold text-slate-800 mb-1.5"
+              >
+                المبلغ المُرجع للتلميذ (دج)
+              </label>
+              <input
+                id="cancel-refund-amount"
+                type="number"
+                min={0}
+                max={cancelTarget.paidAmount}
+                step="any"
+                value={cancelRefundInput}
+                onChange={(e) => setCancelRefundInput(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border-2 border-red-200 focus:border-red-500 focus:outline-none text-base font-bold text-red-700 tabular-nums"
+                required
+              />
+            </div>
+
+            <div className="rounded-xl bg-red-50 border border-red-200 px-3.5 py-2.5 text-xs font-bold text-red-800">
+              {Number(cancelRefundInput || 0) > 0
+                ? `سيُخصم المبلغ ويظهر بالسالب (-${Number(
+                    cancelRefundInput || 0
+                  ).toLocaleString('fr-DZ')} دج) في فترة الساعتين الحالية ومداخيل اليوم.`
+                : 'لن يتم تسجيل أي استرجاع مالي؛ سيتم فقط إغلاق الاشتراك وإسقاط الرصيد المتبقي.'}
+            </div>
+
+            <div className="flex gap-2 pt-1">
+              <button
+                type="submit"
+                disabled={cancelBusy}
+                className="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-sm disabled:opacity-50"
+              >
+                {cancelBusy ? 'جارٍ الإلغاء…' : 'تأكيد إلغاء الاشتراك'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setCancelTarget(null)}
+                className="py-2.5 px-4 rounded-xl border border-slate-200 text-slate-700 font-semibold text-sm"
+              >
+                تراجع
               </button>
             </div>
           </form>

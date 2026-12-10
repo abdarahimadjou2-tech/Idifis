@@ -9,6 +9,17 @@ let activeToken: string | null = null;
 // Observer device pairing credentials (device identity only)
 const OBSERVER_CONFIG_KEY = 'edifice_observer_device_v1';
 const OFFLINE_QUEUE_KEY = 'edifice_offline_scan_queue_v1';
+const OFFLINE_MUTATIONS_KEY = 'edifice_offline_mutations_v1';
+const API_CACHE_PREFIX = 'edifice_api_cache_v1:';
+
+export interface OfflineQueuedMutation {
+  id: string;
+  path: string;
+  method: 'POST' | 'PATCH';
+  body: unknown;
+  label: string;
+  queuedAt: string;
+}
 
 export interface ObserverDeviceConfig {
   serverUrl: string; // e.g. http://192.168.1.15:3000 or empty for same-origin
@@ -72,6 +83,35 @@ export function clearOfflineQueue() {
   localStorage.removeItem(OFFLINE_QUEUE_KEY);
 }
 
+export function getOfflineMutations(): OfflineQueuedMutation[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_MUTATIONS_KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+export function enqueueOfflineMutation(item: OfflineQueuedMutation): OfflineQueuedMutation[] {
+  const cur = getOfflineMutations();
+  const next = [...cur, item];
+  localStorage.setItem(OFFLINE_MUTATIONS_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function removeOfflineMutation(id: string): OfflineQueuedMutation[] {
+  const cur = getOfflineMutations();
+  const next = cur.filter((item) => item.id !== id);
+  localStorage.setItem(OFFLINE_MUTATIONS_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function getTotalOfflineQueueCount(): number {
+  return getOfflineQueue().length + getOfflineMutations().length;
+}
+
 export function getBaseUrl(): string {
   const obs = getObserverDeviceConfig();
   if (obs && obs.serverUrl) {
@@ -80,12 +120,43 @@ export function getBaseUrl(): string {
   return '';
 }
 
+function writeCachedGet(cacheKey: string, data: unknown) {
+  try {
+    localStorage.setItem(cacheKey, JSON.stringify({ savedAt: Date.now(), data }));
+  } catch {
+    // ignore storage quota overflow
+  }
+}
+
+function readCachedGet<T>(cacheKey: string): T | null {
+  try {
+    const raw = localStorage.getItem(cacheKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { data?: T };
+    return parsed && 'data' in parsed ? (parsed.data as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function isNetworkError(err: unknown): boolean {
+  if (!navigator.onLine) return true;
+  if (err instanceof TypeError) return true;
+  if (err instanceof Error && typeof (err as Error & { status?: number }).status === 'number') {
+    return false;
+  }
+  return err instanceof Error && /network|fetch|offline|failed to fetch/i.test(err.message);
+}
+
 export async function apiRequest<T>(
   path: string,
   options: RequestInit = {},
   customBaseUrl?: string
 ): Promise<T> {
   const base = customBaseUrl !== undefined ? customBaseUrl.replace(/\/+$/, '') : getBaseUrl();
+  const method = (options.method || 'GET').toUpperCase();
+  const cacheKey = `${API_CACHE_PREFIX}${base || 'local'}::${path}`;
+
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json');
@@ -99,10 +170,28 @@ export async function apiRequest<T>(
     headers.set('X-Device-Token', obs.deviceToken);
   }
 
-  const res = await fetch(`${base}${path}`, {
-    ...options,
-    headers,
-  });
+  if (method === 'GET' && !navigator.onLine) {
+    const cached = readCachedGet<T>(cacheKey);
+    if (cached !== null) {
+      return cached;
+    }
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      ...options,
+      headers,
+    });
+  } catch (fetchErr) {
+    if (method === 'GET') {
+      const cached = readCachedGet<T>(cacheKey);
+      if (cached !== null) {
+        return cached;
+      }
+    }
+    throw fetchErr;
+  }
 
   if (!res.ok) {
     let errMsg = 'حدث خطأ أثناء الاتصال بالخادم';
@@ -119,7 +208,11 @@ export async function apiRequest<T>(
     throw err;
   }
 
-  return res.json() as Promise<T>;
+  const data = (await res.json()) as T;
+  if (method === 'GET') {
+    writeCachedGet(cacheKey, data);
+  }
+  return data;
 }
 
 export function openWhatsAppProtocol(url: string) {

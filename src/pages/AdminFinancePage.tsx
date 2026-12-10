@@ -18,6 +18,7 @@ import { apiRequest, getAuthToken, getBaseUrl } from '../lib/api';
 import {
   buildObserverLoginQrPayload,
   buildObserverPairQrPayload,
+  calculateSessionValue,
   pickPreferredLanUrl,
 } from '../shared/rules';
 import {
@@ -662,25 +663,40 @@ export function AdminFinancePage({
         <div className="divide-y divide-slate-100">
           {catalog.packages.map((p) => {
             const subj = subjectMap.get(p.subjectId);
+            const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
             return (
-              <div key={p.id} className="py-2 flex items-center justify-between text-sm">
-                <div>
-                  <span className="font-semibold">
-                    {subj?.name} ({subj?.level})
-                  </span>{' '}
-                  — {p.name} ·{' '}
-                  <span className="tabular-nums">
-                    {p.sessionsCount} حصص · {p.price} دج
-                  </span>
+              <div key={p.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm">
+                <div className="space-y-0.5">
+                  <div>
+                    <span className="font-semibold">
+                      {subj?.name} ({subj?.level})
+                    </span>{' '}
+                    — {p.name} ·{' '}
+                    <span className="tabular-nums">
+                      {p.sessionsCount} حصص · {p.price} دج ({sessionVal} دج/حصة)
+                    </span>
+                  </div>
+                  {p.barcode && (
+                    <div className="text-xs text-blue-700 font-semibold tabular-nums">
+                      باركود الدفع بالحصة: <span dir="ltr">{p.barcode}</span>
+                    </div>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  aria-label={`حذف باقة ${p.name}`}
-                  onClick={() => handleDelete(`/api/packages/${p.id}`)}
-                  className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-3 shrink-0">
+                  {p.barcode && (
+                    <div className="hidden sm:block bg-white border border-slate-200 rounded-lg px-2 py-1">
+                      <BarcodeSvg value={p.barcode} height={24} width={1.1} />
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`حذف باقة ${p.name}`}
+                    onClick={() => handleDelete(`/api/packages/${p.id}`)}
+                    className="p-1.5 rounded-lg text-red-600 hover:bg-red-50"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             );
           })}

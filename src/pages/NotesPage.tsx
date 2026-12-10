@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Banknote,
   Check,
   ClipboardList,
   Clock,
@@ -9,7 +10,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiRequest } from '../lib/api';
+import { apiRequest, enqueueOfflineMutation, isNetworkError } from '../lib/api';
 import { formatArabicDateTime, OBSERVER_NOTE_INTERVAL_MS } from '../shared/rules';
 import {
   ARABIC_DAYS,
@@ -19,18 +20,28 @@ import {
   ObserverNoteQuotaStatus,
   Student,
   Subject,
+  TwoHourPaymentsSummary,
   UserPublic,
 } from '../shared/types';
 
 interface NotesPageProps {
   user: UserPublic;
   refreshTick: number;
+  isOffline: boolean;
+  onOfflineQueueChange: () => void;
   notify: (type: 'success' | 'error', msg: string) => void;
 }
 
-export function NotesPage({ user, refreshTick, notify }: NotesPageProps) {
+export function NotesPage({
+  user,
+  refreshTick,
+  isOffline,
+  onOfflineQueueChange,
+  notify,
+}: NotesPageProps) {
   const [notes, setNotes] = useState<ObserverNote[]>([]);
   const [quota, setQuota] = useState<ObserverNoteQuotaStatus | null>(null);
+  const [twoHourPayments, setTwoHourPayments] = useState<TwoHourPaymentsSummary | null>(null);
   const [students, setStudents] = useState<Student[]>([]);
   const [groups, setGroups] = useState<GroupItem[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -53,16 +64,18 @@ export function NotesPage({ user, refreshTick, notify }: NotesPageProps) {
 
   const loadAll = useCallback(async () => {
     try {
-      const [notesRes, studsRes, catRes] = await Promise.all([
+      const [notesRes, studsRes, catRes, twoHourRes] = await Promise.all([
         apiRequest<{ notes: ObserverNote[]; quota: ObserverNoteQuotaStatus }>('/api/notes'),
         apiRequest<Student[]>('/api/students'),
         apiRequest<{ groups: GroupItem[]; subjects: Subject[] }>('/api/catalog'),
+        apiRequest<TwoHourPaymentsSummary>('/api/payments/two-hours'),
       ]);
       setNotes(notesRes.notes);
       setQuota(notesRes.quota);
       setStudents(studsRes);
       setGroups(catRes.groups);
       setSubjects(catRes.subjects);
+      setTwoHourPayments(twoHourRes);
       if (studsRes.length > 0 && !studsRes.some((s) => s.id === studentId)) {
         setStudentId(studsRes[0].id);
       }
@@ -108,22 +121,53 @@ export function NotesPage({ user, refreshTick, notify }: NotesPageProps) {
       notify('error', 'أدخل نص الملاحظة');
       return;
     }
+    const payload = {
+      category,
+      content: content.trim(),
+      studentId: category === 'student' ? studentId || null : null,
+      groupId: category === 'group' ? groupId || null : null,
+    };
+
+    if (isOffline || !navigator.onLine) {
+      enqueueOfflineMutation({
+        id: crypto.randomUUID(),
+        path: '/api/notes',
+        method: 'POST',
+        body: payload,
+        label: 'ملاحظة مراقب',
+        queuedAt: new Date().toISOString(),
+      });
+      onOfflineQueueChange();
+      setContent('');
+      notify('success', 'تم حفظ الملاحظة محلياً وسيتم إرسالها تلقائياً عند عودة الاتصال');
+      return;
+    }
+
     setSubmitting(true);
     try {
       await apiRequest('/api/notes', {
         method: 'POST',
-        body: JSON.stringify({
-          category,
-          content: content.trim(),
-          studentId: category === 'student' ? studentId || null : null,
-          groupId: category === 'group' ? groupId || null : null,
-        }),
+        body: JSON.stringify(payload),
       });
       setContent('');
       notify('success', 'تم حفظ الملاحظة بنجاح');
       await loadAll();
     } catch (err) {
-      notify('error', err instanceof Error ? err.message : 'تعذر إضافة الملاحظة');
+      if (isNetworkError(err)) {
+        enqueueOfflineMutation({
+          id: crypto.randomUUID(),
+          path: '/api/notes',
+          method: 'POST',
+          body: payload,
+          label: 'ملاحظة مراقب',
+          queuedAt: new Date().toISOString(),
+        });
+        onOfflineQueueChange();
+        setContent('');
+        notify('success', 'انقطع الاتصال — حُفظت الملاحظة محلياً وستُرسل تلقائياً');
+      } else {
+        notify('error', err instanceof Error ? err.message : 'تعذر إضافة الملاحظة');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -187,17 +231,31 @@ export function NotesPage({ user, refreshTick, notify }: NotesPageProps) {
           </p>
         </div>
 
-        {quota && (
-          <div className="bg-white border border-blue-200 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-sm shadow-sm">
-            <Clock className="w-4 h-4 text-[#1d4ed8] shrink-0" />
-            <div>
-              <div className="text-[11px] text-slate-500">الفترة الحالية (كل ساعتين)</div>
-              <div className="font-bold text-slate-900 tabular-nums" dir="ltr">
-                {quota.currentPeriodLabel}
+        <div className="flex flex-wrap items-center gap-3">
+          {twoHourPayments && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-sm shadow-sm">
+              <Banknote className="w-4 h-4 text-emerald-700 shrink-0" />
+              <div>
+                <div className="text-[11px] text-emerald-800">إجمالي مدفوعات الساعتين</div>
+                <div className="font-bold text-emerald-900 tabular-nums">
+                  {twoHourPayments.totalAmount.toLocaleString('fr-DZ')} دج ({twoHourPayments.paymentsCount})
+                </div>
               </div>
             </div>
-          </div>
-        )}
+          )}
+
+          {quota && (
+            <div className="bg-white border border-blue-200 rounded-xl px-4 py-2.5 flex items-center gap-2.5 text-sm shadow-sm">
+              <Clock className="w-4 h-4 text-[#1d4ed8] shrink-0" />
+              <div>
+                <div className="text-[11px] text-slate-500">الفترة الحالية (كل ساعتين)</div>
+                <div className="font-bold text-slate-900 tabular-nums" dir="ltr">
+                  {quota.currentPeriodLabel}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
       {/* Cooldown / Status Banner */}

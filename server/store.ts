@@ -4,6 +4,7 @@ import {
   buildAttendanceMessageText,
   calculateCredit,
   calculateSessionValue,
+  calculateSubscriptionCancelRefund,
   calculateTeacherShare,
   canRenewSubscription,
   checkObserverNoteCooldown,
@@ -11,6 +12,8 @@ import {
   filterUnpaidAttendancesForMonth,
   formatTwoHourPeriodLabel,
   generateEan13,
+  generatePackageEan13,
+  getTwoHourWindowBounds,
   isValidAlgerianPhone,
   isValidLevel,
   OBSERVER_NOTE_INTERVAL_MS,
@@ -34,6 +37,8 @@ import {
   Subscription,
   Teacher,
   TeacherPayout,
+  TwoHourPaymentSlot,
+  TwoHourPaymentsSummary,
   UserPublic,
   UserRole,
   UserWithBadge,
@@ -354,12 +359,16 @@ export class SchoolStore {
     const info = this.db
       .prepare('INSERT INTO packages (subjectId, name, sessionsCount, price, createdAt) VALUES (?, ?, ?, ?, ?)')
       .run(subjectId, cleanName, sessionsCount, price, createdAt);
+    const id = Number(info.lastInsertRowid);
+    const barcode = generatePackageEan13(id);
+    this.db.prepare('UPDATE packages SET barcode = ? WHERE id = ?').run(barcode, id);
     return {
-      id: Number(info.lastInsertRowid),
+      id,
       subjectId,
       name: cleanName,
       sessionsCount,
       price,
+      barcode,
       createdAt,
     };
   }
@@ -420,31 +429,169 @@ export class SchoolStore {
         .get() as { value: string } | undefined;
       let maxCounter = metaRow ? Number(metaRow.value) || 0 : 0;
 
-      const cardRows = this.db.prepare('SELECT barcode FROM cards').all() as Array<{ barcode: string }>;
-      for (const r of cardRows) {
-        const c = extractCounterFrom200Barcode(r.barcode);
-        if (c > maxCounter) maxCounter = c;
+      const seqRow = this.db
+        .prepare('SELECT COALESCE(MAX(sequenceNum), 0) AS maxSeq FROM issued_barcodes')
+        .get() as { maxSeq: number };
+      if ((seqRow?.maxSeq || 0) > maxCounter) {
+        maxCounter = seqRow.maxSeq;
       }
-      const subRows = this.db.prepare('SELECT DISTINCT barcode FROM subscriptions').all() as Array<{ barcode: string }>;
-      for (const r of subRows) {
+
+      const existingSet = new Set<string>();
+
+      const issuedRows = this.db
+        .prepare('SELECT barcode FROM issued_barcodes')
+        .all() as Array<{ barcode: string }>;
+      for (const r of issuedRows) {
+        existingSet.add(r.barcode);
         const c = extractCounterFrom200Barcode(r.barcode);
         if (c > maxCounter) maxCounter = c;
       }
 
+      const cardRows = this.db.prepare('SELECT barcode FROM cards').all() as Array<{ barcode: string }>;
+      for (const r of cardRows) {
+        existingSet.add(r.barcode);
+        const c = extractCounterFrom200Barcode(r.barcode);
+        if (c > maxCounter) maxCounter = c;
+      }
+
+      const subRows = this.db.prepare('SELECT DISTINCT barcode FROM subscriptions').all() as Array<{ barcode: string }>;
+      for (const r of subRows) {
+        existingSet.add(r.barcode);
+        const c = extractCounterFrom200Barcode(r.barcode);
+        if (c > maxCounter) maxCounter = c;
+      }
+
+      const badgeRows = this.db
+        .prepare('SELECT badgeCode FROM users WHERE badgeCode IS NOT NULL')
+        .all() as Array<{ badgeCode: string }>;
+      for (const r of badgeRows) {
+        existingSet.add(r.badgeCode);
+      }
+
+      const now = this.nowIso();
+      const insIssued = this.db.prepare(
+        'INSERT INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt) VALUES (?, ?, ?, NULL)'
+      );
+
       const codes: string[] = [];
-      for (let i = 0; i < count; i++) {
+      while (codes.length < count) {
         maxCounter += 1;
-        codes.push(generateEan13(maxCounter));
+        const candidate = generateEan13(maxCounter);
+        if (existingSet.has(candidate)) {
+          continue;
+        }
+        insIssued.run(candidate, maxCounter, now);
+        existingSet.add(candidate);
+        codes.push(candidate);
       }
 
       this.db
-        .prepare("INSERT INTO app_meta (key, value) VALUES ('barcodeCounter', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+        .prepare(
+          "INSERT INTO app_meta (key, value) VALUES ('barcodeCounter', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
         .run(String(maxCounter));
 
       return codes;
     });
 
     return tx();
+  }
+
+  markBarcodesPrinted(barcodes: string[]): { markedCount: number; printedAt: string } {
+    const cleanCodes = Array.from(
+      new Set(
+        (Array.isArray(barcodes) ? barcodes : [])
+          .map((b) => String(b ?? '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (cleanCodes.length === 0) {
+      throw new Error('لا توجد بطاقات لتسجيل طباعتها');
+    }
+
+    const tx = this.db.transaction(() => {
+      const now = this.nowIso();
+      const selectExisting = this.db.prepare(
+        'SELECT barcode, printedAt FROM issued_barcodes WHERE barcode = ?'
+      );
+      const updatePrinted = this.db.prepare(
+        'UPDATE issued_barcodes SET printedAt = COALESCE(printedAt, ?) WHERE barcode = ?'
+      );
+      const insertPrinted = this.db.prepare(
+        'INSERT INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt) VALUES (?, ?, ?, ?)'
+      );
+
+      let maxExtracted = 0;
+      let newlyMarked = 0;
+
+      for (const code of cleanCodes) {
+        const seq = extractCounterFrom200Barcode(code);
+        if (seq > maxExtracted) maxExtracted = seq;
+
+        const existing = selectExisting.get(code) as
+          | { barcode: string; printedAt: string | null }
+          | undefined;
+        if (existing) {
+          if (!existing.printedAt) {
+            updatePrinted.run(now, code);
+            newlyMarked += 1;
+          }
+        } else {
+          insertPrinted.run(code, seq, now, now);
+          newlyMarked += 1;
+        }
+      }
+
+      if (maxExtracted > 0) {
+        const cur = Number(
+          (
+            this.db.prepare("SELECT value FROM app_meta WHERE key = 'barcodeCounter'").get() as {
+              value: string;
+            } | undefined
+          )?.value || '0'
+        );
+        if (maxExtracted > cur) {
+          this.db
+            .prepare(
+              "INSERT INTO app_meta (key, value) VALUES ('barcodeCounter', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .run(String(maxExtracted));
+        }
+      }
+
+      return { markedCount: newlyMarked, printedAt: now };
+    });
+
+    return tx();
+  }
+
+  getBarcodeRegistryStats(): {
+    totalIssued: number;
+    totalPrinted: number;
+    unprintedCount: number;
+    lastPrintedAt: string | null;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT
+          COUNT(*) AS totalIssued,
+          COUNT(printedAt) AS totalPrinted,
+          MAX(printedAt) AS lastPrintedAt
+         FROM issued_barcodes`
+      )
+      .get() as {
+      totalIssued: number;
+      totalPrinted: number;
+      lastPrintedAt: string | null;
+    };
+    const totalIssued = Number(row?.totalIssued || 0);
+    const totalPrinted = Number(row?.totalPrinted || 0);
+    return {
+      totalIssued,
+      totalPrinted,
+      unprintedCount: Math.max(0, totalIssued - totalPrinted),
+      lastPrintedAt: row?.lastPrintedAt ?? null,
+    };
   }
 
   // ================= STUDENTS & SUBSCRIPTIONS =================
@@ -530,28 +677,39 @@ export class SchoolStore {
     const subscriptions = this.getEnrichedSubscriptions('WHERE sub.studentId = ?', [studentId]);
     const payments = this.db
       .prepare(
-        `SELECT p.*, subj.name as subjectName
+        `SELECT p.*,
+                COALESCE(subj.name, pkgSubj.name) as subjectName,
+                pkg.name as packageName
          FROM payments p
-         JOIN subscriptions sub ON sub.id = p.subscriptionId
-         JOIN subjects subj ON subj.id = sub.subjectId
+         LEFT JOIN subscriptions sub ON sub.id = p.subscriptionId
+         LEFT JOIN subjects subj ON subj.id = sub.subjectId
+         LEFT JOIN packages pkg ON pkg.id = COALESCE(p.packageId, sub.packageId)
+         LEFT JOIN subjects pkgSubj ON pkgSubj.id = pkg.subjectId
          WHERE p.studentId = ?
          ORDER BY p.paidAt DESC, p.id DESC`
       )
       .all(studentId) as PaymentRecord[];
-    const attendances = this.db
-      .prepare(
-        `SELECT a.*, subj.name as subjectName, t.name as teacherName
-         FROM attendances a
-         JOIN subjects subj ON subj.id = a.subjectId
-         JOIN teachers t ON t.id = a.teacherId
-         WHERE a.studentId = ?
-         ORDER BY a.attendedAt DESC, a.id DESC`
-      )
-      .all(studentId) as AttendanceRecord[];
+    const attendances = (
+      this.db
+        .prepare(
+          `SELECT a.*, subj.name as subjectName, t.name as teacherName, pkg.name as packageName
+           FROM attendances a
+           JOIN subjects subj ON subj.id = a.subjectId
+           JOIN teachers t ON t.id = a.teacherId
+           LEFT JOIN packages pkg ON pkg.id = a.packageId
+           WHERE a.studentId = ?
+           ORDER BY a.attendedAt DESC, a.id DESC`
+        )
+        .all(studentId) as AttendanceRecord[]
+    ).map((a) => ({
+      ...a,
+      isDropIn: a.subscriptionId === null,
+    }));
 
-    const totalPaid = payments.reduce((acc, p) => acc + p.amount, 0);
+    const totalPaid = Math.round(payments.reduce((acc, p) => acc + p.amount, 0) * 100) / 100;
     const totalCredit = subscriptions.reduce(
-      (acc, s) => acc + calculateCredit(s.price, s.paidAmount),
+      (acc, s) =>
+        s.status === 'cancelled' ? acc : acc + calculateCredit(s.price, s.paidAmount),
       0
     );
 
@@ -639,8 +797,12 @@ export class SchoolStore {
 
       const existingSubsOnCard = existingCard
         ? (this.db
-            .prepare('SELECT subjectId, remainingSessions FROM subscriptions WHERE barcode = ?')
-            .all(barcode) as Array<{ subjectId: number; remainingSessions: number }>)
+            .prepare('SELECT subjectId, remainingSessions, status FROM subscriptions WHERE barcode = ?')
+            .all(barcode) as Array<{
+            subjectId: number;
+            remainingSessions: number;
+            status?: 'active' | 'cancelled';
+          }>)
         : [];
 
       const check = validateCardAssignment(
@@ -701,8 +863,14 @@ export class SchoolStore {
           .run(subscriptionId, targetStudentId!, paidAmount, now, 'registration');
       }
 
-      // Advance barcode counter if it's a 200... EAN-13 card
+      // Permanently record card barcode & advance barcode counter if it's a 200... EAN-13 card
       const extracted = extractCounterFrom200Barcode(barcode);
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt) VALUES (?, ?, ?, ?)'
+        )
+        .run(barcode, extracted, now, now);
+
       if (extracted > 0) {
         const cur = Number(
           (
@@ -762,6 +930,27 @@ export class SchoolStore {
           .prepare('SELECT studentId FROM cards WHERE barcode = ?')
           .get(cleanBarcode) as { studentId: number } | undefined;
         if (!card) {
+          const pkgRow = this.db
+            .prepare('SELECT * FROM packages WHERE barcode = ?')
+            .get(cleanBarcode) as PackageItem | undefined;
+          if (pkgRow) {
+            const subj = this.db
+              .prepare(
+                `SELECT s.*, t.name as teacherName, t.percentage as teacherPercentage
+                 FROM subjects s
+                 JOIN teachers t ON t.id = s.teacherId
+                 WHERE s.id = ?`
+              )
+              .get(pkgRow.subjectId) as Subject | undefined;
+            if (subj) {
+              return {
+                status: 'package_session_prompt',
+                pkg: pkgRow,
+                subject: subj,
+                defaultSessionPrice: calculateSessionValue(pkgRow.price, pkgRow.sessionsCount),
+              };
+            }
+          }
           return { status: 'unknown_card' };
         }
         studentRow = this.db
@@ -794,6 +983,9 @@ export class SchoolStore {
 
       let chosenSub: Subscription | null = null;
       if (input.subscriptionId) {
+        if (subsPool[0].status === 'cancelled') {
+          return { status: 'not_enrolled', student };
+        }
         if (subsPool[0].remainingSessions <= 0) {
           return { status: 'depleted', student, subscriptions: subsPool };
         }
@@ -923,9 +1115,260 @@ export class SchoolStore {
     return tx();
   }
 
+  recordPackageSession(input: {
+    packageId: number;
+    studentName: string;
+    studentId?: number | null;
+    amount?: number;
+    clientMutationId?: string;
+  }): Extract<ScanOutcome, { status: 'package_session_success' }> {
+    const tx = this.db.transaction(() => {
+      if (input.clientMutationId) {
+        const prev = this.db
+          .prepare('SELECT resultJson FROM processed_mutations WHERE clientMutationId = ?')
+          .get(input.clientMutationId) as { resultJson: string } | undefined;
+        if (prev) {
+          return JSON.parse(prev.resultJson) as Extract<
+            ScanOutcome,
+            { status: 'package_session_success' }
+          >;
+        }
+      }
+
+      const pkg = this.db.prepare('SELECT * FROM packages WHERE id = ?').get(input.packageId) as
+        | PackageItem
+        | undefined;
+      if (!pkg) {
+        throw new Error('الباقة غير موجودة');
+      }
+
+      const subject = this.db
+        .prepare(
+          `SELECT s.*, t.name as teacherName, t.percentage as teacherPercentage
+           FROM subjects s
+           JOIN teachers t ON t.id = s.teacherId
+           WHERE s.id = ?`
+        )
+        .get(pkg.subjectId) as
+        | (Subject & { teacherName: string; teacherPercentage: number })
+        | undefined;
+      if (!subject) {
+        throw new Error('المادة غير موجودة');
+      }
+
+      let linkedStudentId: number | null = null;
+      let cleanName = (input.studentName ?? '').trim();
+      if (input.studentId) {
+        const st = this.db
+          .prepare('SELECT id, fullName FROM students WHERE id = ?')
+          .get(Number(input.studentId)) as { id: number; fullName: string } | undefined;
+        if (st) {
+          linkedStudentId = st.id;
+          if (!cleanName) cleanName = st.fullName;
+        }
+      }
+      if (!cleanName) {
+        throw new Error('أدخل اسم التلميذ لتسجيل الحصة');
+      }
+
+      const defaultAmt = calculateSessionValue(pkg.price, pkg.sessionsCount);
+      const amount =
+        input.amount !== undefined && input.amount !== null
+          ? Math.round(Number(input.amount) * 100) / 100
+          : defaultAmt;
+      if (!Number.isFinite(amount) || amount <= 0) {
+        throw new Error('مبلغ الحصة يجب أن يكون أكبر من 0');
+      }
+
+      const now = this.nowIso();
+      const payInfo = this.db
+        .prepare(
+          `INSERT INTO payments
+           (subscriptionId, studentId, packageId, walkInStudentName, amount, paidAt, type)
+           VALUES (NULL, ?, ?, ?, ?, ?, 'session_dropin')`
+        )
+        .run(linkedStudentId, pkg.id, cleanName, amount, now);
+      const paymentId = Number(payInfo.lastInsertRowid);
+
+      const attInfo = this.db
+        .prepare(
+          `INSERT INTO attendances
+           (studentId, subscriptionId, subjectId, teacherId, packageId, walkInStudentName, paymentId, attendedAt, sessionValue, teacherPercentage, teacherPayoutId)
+           VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+        )
+        .run(
+          linkedStudentId,
+          subject.id,
+          subject.teacherId,
+          pkg.id,
+          cleanName,
+          paymentId,
+          now,
+          amount,
+          subject.teacherPercentage
+        );
+      const attendanceId = Number(attInfo.lastInsertRowid);
+
+      const attendance: AttendanceRecord = {
+        id: attendanceId,
+        studentId: linkedStudentId,
+        subscriptionId: null,
+        subjectId: subject.id,
+        teacherId: subject.teacherId,
+        packageId: pkg.id,
+        walkInStudentName: cleanName,
+        paymentId,
+        attendedAt: now,
+        sessionValue: amount,
+        teacherPercentage: subject.teacherPercentage,
+        teacherPayoutId: null,
+        studentName: cleanName,
+        subjectName: subject.name,
+        teacherName: subject.teacherName,
+        packageName: pkg.name,
+        isDropIn: true,
+      };
+
+      const payment: PaymentRecord = {
+        id: paymentId,
+        subscriptionId: null,
+        studentId: linkedStudentId,
+        packageId: pkg.id,
+        walkInStudentName: cleanName,
+        amount,
+        paidAt: now,
+        type: 'session_dropin',
+        studentName: cleanName,
+        subjectName: subject.name,
+        packageName: pkg.name,
+      };
+
+      const outcome: Extract<ScanOutcome, { status: 'package_session_success' }> = {
+        status: 'package_session_success',
+        pkg,
+        subject,
+        studentName: cleanName,
+        studentId: linkedStudentId,
+        amount,
+        attendance,
+        payment,
+      };
+
+      if (input.clientMutationId) {
+        this.db
+          .prepare(
+            'INSERT INTO processed_mutations (clientMutationId, resultJson, createdAt) VALUES (?, ?, ?)'
+          )
+          .run(input.clientMutationId, JSON.stringify(outcome), now);
+      }
+
+      return outcome;
+    });
+
+    return tx();
+  }
+
+  cancelSubscriptionWithRefund(
+    subscriptionId: number,
+    customRefundAmount?: number
+  ): {
+    subscription: Subscription;
+    refundPayment: PaymentRecord | null;
+    usedSessions: number;
+    sessionValue: number;
+    deductedAmount: number;
+    refundAmount: number;
+  } {
+    const tx = this.db.transaction(() => {
+      const sub = this.db
+        .prepare('SELECT * FROM subscriptions WHERE id = ?')
+        .get(subscriptionId) as Subscription | undefined;
+      if (!sub) {
+        throw new Error('الاشتراك غير موجود');
+      }
+      if (sub.status === 'cancelled') {
+        throw new Error('هذا الاشتراك ملغى مسبقا');
+      }
+
+      const calc = calculateSubscriptionCancelRefund({
+        price: sub.price,
+        paidAmount: sub.paidAmount,
+        totalSessions: sub.totalSessions,
+        remainingSessions: sub.remainingSessions,
+      });
+
+      const refundAmount =
+        customRefundAmount !== undefined && customRefundAmount !== null
+          ? Math.round(Number(customRefundAmount) * 100) / 100
+          : calc.refundAmount;
+
+      if (!Number.isFinite(refundAmount) || refundAmount < 0 || refundAmount > sub.paidAmount + 0.01) {
+        throw new Error(`مبلغ الاسترجاع يجب أن يكون بين 0 و ${sub.paidAmount} دج`);
+      }
+
+      const appliedRefund = Math.min(sub.paidAmount, refundAmount);
+      const netPaidAfterRefund = Math.max(
+        0,
+        Math.round((sub.paidAmount - appliedRefund) * 100) / 100
+      );
+      const settledPrice =
+        appliedRefund > 0
+          ? netPaidAfterRefund
+          : Math.max(calc.deductedAmount, netPaidAfterRefund);
+
+      const now = this.nowIso();
+
+      this.db
+        .prepare(
+          `UPDATE subscriptions
+           SET status = 'cancelled',
+               cancelledAt = ?,
+               refundedAmount = ?,
+               remainingSessions = 0,
+               paidAmount = ?,
+               price = ?
+           WHERE id = ?`
+        )
+        .run(now, appliedRefund, netPaidAfterRefund, settledPrice, subscriptionId);
+
+      let refundPayment: PaymentRecord | null = null;
+      if (appliedRefund > 0) {
+        const negAmount = -appliedRefund;
+        const pInfo = this.db
+          .prepare(
+            `INSERT INTO payments
+             (subscriptionId, studentId, packageId, walkInStudentName, amount, paidAt, type)
+             VALUES (?, ?, ?, NULL, ?, ?, 'refund')`
+          )
+          .run(subscriptionId, sub.studentId, sub.packageId, negAmount, now);
+        refundPayment = {
+          id: Number(pInfo.lastInsertRowid),
+          subscriptionId,
+          studentId: sub.studentId,
+          packageId: sub.packageId,
+          amount: negAmount,
+          paidAt: now,
+          type: 'refund',
+        };
+      }
+
+      const updatedSub = this.getEnrichedSubscriptions('WHERE sub.id = ?', [subscriptionId])[0];
+      return {
+        subscription: updatedSub,
+        refundPayment,
+        usedSessions: calc.usedSessions,
+        sessionValue: calc.sessionValue,
+        deductedAmount: calc.deductedAmount,
+        refundAmount: appliedRefund,
+      };
+    });
+
+    return tx();
+  }
+
   undoAttendance(attendanceId: number): {
     attendanceId: number;
-    studentId: number;
+    studentId: number | null;
     subscription: Subscription | null;
   } {
     const tx = this.db.transaction(() => {
@@ -951,9 +1394,20 @@ export class SchoolStore {
 
       this.db.prepare('DELETE FROM attendances WHERE id = ?').run(attendanceId);
 
+      if (att.subscriptionId === null) {
+        if (att.paymentId) {
+          this.db.prepare('DELETE FROM payments WHERE id = ?').run(att.paymentId);
+        }
+        return {
+          attendanceId,
+          studentId: att.studentId,
+          subscription: null,
+        };
+      }
+
       this.db
         .prepare(
-          'UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ?'
+          "UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ? AND status != 'cancelled'"
         )
         .run(att.subscriptionId);
 
@@ -981,13 +1435,16 @@ export class SchoolStore {
       if (att.teacherPayoutId !== null) {
         throw new Error('لا يمكن تعديل حضور تمت تسويته مع الأستاذ مسبقا');
       }
+      if (att.subscriptionId === null || att.studentId === null) {
+        throw new Error('لا يمكن نقل حصة الدفع الفردي إلى اشتراك؛ يمكنك التراجع عنها');
+      }
 
       if (att.subscriptionId === newSubscriptionId) {
         const current = this.db
           .prepare(
             `SELECT a.*, st.fullName as studentName, subj.name as subjectName, t.name as teacherName
              FROM attendances a
-             JOIN students st ON st.id = a.studentId
+             LEFT JOIN students st ON st.id = a.studentId
              JOIN subjects subj ON subj.id = a.subjectId
              JOIN teachers t ON t.id = a.teacherId
              WHERE a.id = ?`
@@ -1001,6 +1458,9 @@ export class SchoolStore {
         .get(newSubscriptionId) as Subscription | undefined;
       if (!newSub) {
         throw new Error('الاشتراك المختار غير موجود');
+      }
+      if (newSub.status === 'cancelled') {
+        throw new Error('لا يمكن نقل الحصة إلى اشتراك ملغى');
       }
       if (newSub.studentId !== att.studentId) {
         throw new Error('الاشتراك المختار لا يتبع نفس التلميذ');
@@ -1023,7 +1483,7 @@ export class SchoolStore {
       // Restore 1 session to old subscription and deduct 1 from new subscription
       this.db
         .prepare(
-          'UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ?'
+          "UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ? AND status != 'cancelled'"
         )
         .run(att.subscriptionId);
 
@@ -1154,9 +1614,12 @@ export class SchoolStore {
 
       const allSameSubject = this.db
         .prepare(
-          'SELECT remainingSessions FROM subscriptions WHERE studentId = ? AND subjectId = ?'
+          'SELECT remainingSessions, status FROM subscriptions WHERE studentId = ? AND subjectId = ?'
         )
-        .all(oldSub.studentId, oldSub.subjectId) as Array<{ remainingSessions: number }>;
+        .all(oldSub.studentId, oldSub.subjectId) as Array<{
+        remainingSessions: number;
+        status?: 'active' | 'cancelled';
+      }>;
 
       if (!canRenewSubscription(allSameSubject)) {
         throw new Error('لا يمكن تجديد الاشتراك قبل نفاد الحصص المتبقية');
@@ -1225,7 +1688,7 @@ export class SchoolStore {
          FROM subscriptions sub
          JOIN students st ON st.id = sub.studentId
          JOIN subjects subj ON subj.id = sub.subjectId
-         WHERE (sub.price - sub.paidAmount) > 0.01
+         WHERE sub.status != 'cancelled' AND (sub.price - sub.paidAmount) > 0.01
          ORDER BY credit DESC, sub.id DESC`
       )
       .all() as Array<{
@@ -1267,6 +1730,7 @@ export class SchoolStore {
         .prepare('SELECT * FROM subscriptions WHERE id = ?')
         .get(subscriptionId) as Subscription | undefined;
       if (!sub) throw new Error('الاشتراك غير موجود');
+      if (sub.status === 'cancelled') throw new Error('لا يمكن تسوية كريدي اشتراك ملغى');
 
       const credit = calculateCredit(sub.price, sub.paidAmount);
       if (credit <= 0) throw new Error('لا يوجد دين على هذا الاشتراك');
@@ -1382,7 +1846,7 @@ export class SchoolStore {
       .prepare(
         `SELECT a.*, sub.groupId
          FROM attendances a
-         JOIN subscriptions sub ON sub.id = a.subscriptionId
+         LEFT JOIN subscriptions sub ON sub.id = a.subscriptionId
          WHERE a.teacherId = ?
          ORDER BY a.attendedAt DESC`
       )
@@ -1446,6 +1910,7 @@ export class SchoolStore {
              LEFT JOIN groups grp ON grp.id = sub.groupId
              WHERE sub.subjectId IN (${subjectIds.map(() => '?').join(',')})
                AND sub.remainingSessions > 0
+               AND sub.status != 'cancelled'
              ORDER BY st.fullName ASC`
           )
           .all(...subjectIds) as Array<{
@@ -1558,34 +2023,93 @@ export class SchoolStore {
         .prepare('SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ?')
         .get(today) as { cnt: number }
     ).cnt;
+    const todayDropInCount = (
+      this.db
+        .prepare(
+          'SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ? AND subscriptionId IS NULL'
+        )
+        .get(today) as { cnt: number }
+    ).cnt;
     const totalCredit = (
       this.db
-        .prepare('SELECT COALESCE(SUM(MAX(0, price - paidAmount)), 0) as total FROM subscriptions')
+        .prepare(
+          "SELECT COALESCE(SUM(MAX(0, price - paidAmount)), 0) as total FROM subscriptions WHERE status != 'cancelled'"
+        )
         .get() as { total: number }
     ).total;
     const expiredSubscriptionsCount = (
       this.db
-        .prepare('SELECT COUNT(*) as cnt FROM subscriptions WHERE remainingSessions = 0')
+        .prepare(
+          "SELECT COUNT(*) as cnt FROM subscriptions WHERE remainingSessions = 0 AND status != 'cancelled'"
+        )
         .get() as { cnt: number }
     ).cnt;
 
-    const recentAttendances = this.db
-      .prepare(
-        `SELECT a.*, st.fullName as studentName, subj.name as subjectName, t.name as teacherName
-         FROM attendances a
-         JOIN students st ON st.id = a.studentId
-         JOIN subjects subj ON subj.id = a.subjectId
-         JOIN teachers t ON t.id = a.teacherId
-         ORDER BY a.attendedAt DESC, a.id DESC
-         LIMIT 8`
-      )
-      .all() as AttendanceRecord[];
+    const recentAttendances = (
+      this.db
+        .prepare(
+          `SELECT a.*,
+                  COALESCE(st.fullName, a.walkInStudentName, 'تلميذ بالحصة') as studentName,
+                  subj.name as subjectName,
+                  t.name as teacherName,
+                  pkg.name as packageName
+           FROM attendances a
+           LEFT JOIN students st ON st.id = a.studentId
+           JOIN subjects subj ON subj.id = a.subjectId
+           JOIN teachers t ON t.id = a.teacherId
+           LEFT JOIN packages pkg ON pkg.id = a.packageId
+           ORDER BY a.attendedAt DESC, a.id DESC
+           LIMIT 8`
+        )
+        .all() as AttendanceRecord[]
+    ).map((a) => ({
+      ...a,
+      isDropIn: a.subscriptionId === null,
+    }));
 
     const pendingMessagesCount = (
       this.db
         .prepare("SELECT COUNT(*) as cnt FROM message_queue WHERE status = 'pending'")
         .get() as { cnt: number }
     ).cnt;
+
+    const todayAttAgg = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(sessionValue), 0) as sessionsRevenue,
+                COALESCE(SUM(sessionValue * teacherPercentage / 100.0), 0) as teacherShares
+         FROM attendances
+         WHERE substr(attendedAt, 1, 10) = ?`
+      )
+      .get(today) as { sessionsRevenue: number; teacherShares: number };
+
+    const todayPayAgg = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(amount), 0) as netCash,
+                COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as positiveCash,
+                COALESCE(SUM(CASE WHEN amount < 0 THEN amount ELSE 0 END), 0) as refundsTotal,
+                COALESCE(SUM(CASE WHEN type = 'session_dropin' THEN amount ELSE 0 END), 0) as dropInCash
+         FROM payments
+         WHERE substr(paidAt, 1, 10) = ?`
+      )
+      .get(today) as {
+      netCash: number;
+      positiveCash: number;
+      refundsTotal: number;
+      dropInCash: number;
+    };
+
+    const todayStats = {
+      todayAttendanceCount,
+      todayDropInCount,
+      cashReceived: Math.round(todayPayAgg.netCash * 100) / 100,
+      positiveCash: Math.round(todayPayAgg.positiveCash * 100) / 100,
+      refundsTotal: Math.round(todayPayAgg.refundsTotal * 100) / 100,
+      dropInCash: Math.round(todayPayAgg.dropInCash * 100) / 100,
+      sessionsValue: Math.round(todayAttAgg.sessionsRevenue * 100) / 100,
+      teacherShares: Math.round(todayAttAgg.teacherShares * 100) / 100,
+      schoolProfit:
+        Math.round((todayAttAgg.sessionsRevenue - todayAttAgg.teacherShares) * 100) / 100,
+    };
 
     let finance = null;
     if (includeFinanceMetrics) {
@@ -1613,6 +2137,8 @@ export class SchoolStore {
       };
     }
 
+    const twoHourSummary = this.getTwoHourPaymentsSummary();
+
     return {
       studentCount,
       todayAttendanceCount,
@@ -1620,7 +2146,159 @@ export class SchoolStore {
       expiredSubscriptionsCount,
       recentAttendances,
       pendingMessagesCount,
+      todayStats,
+      twoHourPayments: {
+        periodLabel: twoHourSummary.periodLabel,
+        totalAmount: twoHourSummary.totalAmount,
+        paymentsCount: twoHourSummary.paymentsCount,
+        byType: twoHourSummary.byType,
+      },
       finance,
+    };
+  }
+
+  getTwoHourPaymentsSummary(
+    targetDateYYYYMMDD?: string,
+    slotStartIso?: string,
+    now: Date = new Date()
+  ): TwoHourPaymentsSummary {
+    const currentBounds = getTwoHourWindowBounds(now);
+    const activeDateStr =
+      targetDateYYYYMMDD && /^\d{4}-\d{2}-\d{2}$/.test(targetDateYYYYMMDD)
+        ? targetDateYYYYMMDD
+        : currentBounds.dateYYYYMMDD;
+
+    const [yr, mo, dy] = activeDateStr.split('-').map(Number);
+    const dayStart = new Date(yr, mo - 1, dy, 0, 0, 0, 0);
+    const dayEnd = new Date(yr, mo - 1, dy + 1, 0, 0, 0, 0);
+
+    const dayPayments = this.db
+      .prepare(
+        `SELECT p.*,
+                COALESCE(st.fullName, p.walkInStudentName, 'تلميذ بالحصة') as studentName,
+                COALESCE(subj.name, pkgSubj.name) as subjectName,
+                pkg.name as packageName
+         FROM payments p
+         LEFT JOIN students st ON st.id = p.studentId
+         LEFT JOIN subscriptions sub ON sub.id = p.subscriptionId
+         LEFT JOIN subjects subj ON subj.id = sub.subjectId
+         LEFT JOIN packages pkg ON pkg.id = COALESCE(p.packageId, sub.packageId)
+         LEFT JOIN subjects pkgSubj ON pkgSubj.id = pkg.subjectId
+         WHERE p.paidAt >= ? AND p.paidAt < ?
+         ORDER BY p.paidAt DESC, p.id DESC`
+      )
+      .all(dayStart.toISOString(), dayEnd.toISOString()) as PaymentRecord[];
+
+    let selectedBounds =
+      activeDateStr === currentBounds.dateYYYYMMDD
+        ? currentBounds
+        : getTwoHourWindowBounds(new Date(yr, mo - 1, dy, now.getHours(), 0, 0, 0));
+
+    if (slotStartIso) {
+      const parsed = new Date(slotStartIso);
+      if (Number.isFinite(parsed.getTime())) {
+        const candidate = getTwoHourWindowBounds(parsed);
+        if (candidate.dateYYYYMMDD === activeDateStr) {
+          selectedBounds = candidate;
+        }
+      }
+    }
+
+    const slotBuckets = new Map<
+      number,
+      { totalAmount: number; positiveAmount: number; refundAmount: number; paymentsCount: number }
+    >();
+    for (const p of dayPayments) {
+      const paidMs = new Date(p.paidAt).getTime();
+      const slotIdx = Math.max(
+        0,
+        Math.min(11, Math.floor((paidMs - dayStart.getTime()) / OBSERVER_NOTE_INTERVAL_MS))
+      );
+      const cur = slotBuckets.get(slotIdx) ?? {
+        totalAmount: 0,
+        positiveAmount: 0,
+        refundAmount: 0,
+        paymentsCount: 0,
+      };
+      cur.totalAmount = Math.round((cur.totalAmount + p.amount) * 100) / 100;
+      if (p.amount >= 0) {
+        cur.positiveAmount = Math.round((cur.positiveAmount + p.amount) * 100) / 100;
+      } else {
+        cur.refundAmount = Math.round((cur.refundAmount + p.amount) * 100) / 100;
+      }
+      cur.paymentsCount += 1;
+      slotBuckets.set(slotIdx, cur);
+    }
+
+    const currentSlotIdx =
+      activeDateStr === currentBounds.dateYYYYMMDD
+        ? Math.floor(now.getHours() / 2)
+        : -1;
+    const selectedSlotIdx = Math.max(
+      0,
+      Math.min(
+        11,
+        Math.floor((new Date(selectedBounds.startIso).getTime() - dayStart.getTime()) / OBSERVER_NOTE_INTERVAL_MS)
+      )
+    );
+
+    const todaySlots: TwoHourPaymentSlot[] = [];
+    for (let idx = 0; idx < 12; idx++) {
+      const bucket = slotBuckets.get(idx);
+      const isCurrent = idx === currentSlotIdx;
+      const isSelected = idx === selectedSlotIdx;
+      if (!bucket && !isCurrent && !isSelected) continue;
+      const sStart = new Date(dayStart.getTime() + idx * OBSERVER_NOTE_INTERVAL_MS);
+      const sEnd = new Date(sStart.getTime() + OBSERVER_NOTE_INTERVAL_MS);
+      todaySlots.push({
+        periodLabel: formatTwoHourPeriodLabel(sStart),
+        startIso: sStart.toISOString(),
+        endIso: sEnd.toISOString(),
+        totalAmount: bucket?.totalAmount ?? 0,
+        positiveAmount: bucket?.positiveAmount ?? 0,
+        refundAmount: bucket?.refundAmount ?? 0,
+        paymentsCount: bucket?.paymentsCount ?? 0,
+        isCurrent,
+      });
+    }
+
+    const selectedPayments = dayPayments.filter(
+      (p) => p.paidAt >= selectedBounds.startIso && p.paidAt < selectedBounds.endIso
+    );
+
+    const byType = {
+      registration: 0,
+      credit_settlement: 0,
+      renewal: 0,
+      session_dropin: 0,
+      refund: 0,
+    };
+    let totalAmount = 0;
+    for (const p of selectedPayments) {
+      totalAmount = Math.round((totalAmount + p.amount) * 100) / 100;
+      if (p.type === 'registration') {
+        byType.registration = Math.round((byType.registration + p.amount) * 100) / 100;
+      } else if (p.type === 'credit_settlement') {
+        byType.credit_settlement = Math.round((byType.credit_settlement + p.amount) * 100) / 100;
+      } else if (p.type === 'renewal') {
+        byType.renewal = Math.round((byType.renewal + p.amount) * 100) / 100;
+      } else if (p.type === 'session_dropin') {
+        byType.session_dropin = Math.round((byType.session_dropin + p.amount) * 100) / 100;
+      } else if (p.type === 'refund') {
+        byType.refund = Math.round((byType.refund + p.amount) * 100) / 100;
+      }
+    }
+
+    return {
+      date: activeDateStr,
+      periodLabel: selectedBounds.periodLabel,
+      windowStartIso: selectedBounds.startIso,
+      windowEndIso: selectedBounds.endIso,
+      totalAmount,
+      paymentsCount: selectedPayments.length,
+      byType,
+      payments: selectedPayments,
+      todaySlots,
     };
   }
 
@@ -1671,14 +2349,19 @@ export class SchoolStore {
     return tx();
   }
 
-  getDailyRevenue(dateYYYYMMDD: string) {
+  getDailyRevenue(dateYYYYMMDD: string, slotStartIso?: string) {
     const payments = this.db
       .prepare(
-        `SELECT p.*, st.fullName as studentName, subj.name as subjectName
+        `SELECT p.*,
+                COALESCE(st.fullName, p.walkInStudentName, 'تلميذ بالحصة') as studentName,
+                COALESCE(subj.name, pkgSubj.name) as subjectName,
+                pkg.name as packageName
          FROM payments p
-         JOIN students st ON st.id = p.studentId
-         JOIN subscriptions sub ON sub.id = p.subscriptionId
-         JOIN subjects subj ON subj.id = sub.subjectId
+         LEFT JOIN students st ON st.id = p.studentId
+         LEFT JOIN subscriptions sub ON sub.id = p.subscriptionId
+         LEFT JOIN subjects subj ON subj.id = sub.subjectId
+         LEFT JOIN packages pkg ON pkg.id = COALESCE(p.packageId, sub.packageId)
+         LEFT JOIN subjects pkgSubj ON pkgSubj.id = pkg.subjectId
          WHERE substr(p.paidAt, 1, 10) = ?
          ORDER BY p.paidAt DESC, p.id DESC`
       )
@@ -1687,14 +2370,27 @@ export class SchoolStore {
     const attAgg = this.db
       .prepare(
         `SELECT COUNT(*) as sessionsCount,
+                COALESCE(SUM(CASE WHEN subscriptionId IS NULL THEN 1 ELSE 0 END), 0) as dropInSessionsCount,
                 COALESCE(SUM(sessionValue), 0) as sessionsValue,
+                COALESCE(SUM(sessionValue * teacherPercentage / 100.0), 0) as teacherShares,
                 COALESCE(SUM(sessionValue * (1.0 - teacherPercentage / 100.0)), 0) as schoolShare
          FROM attendances
          WHERE substr(attendedAt, 1, 10) = ?`
       )
-      .get(dateYYYYMMDD) as { sessionsCount: number; sessionsValue: number; schoolShare: number };
+      .get(dateYYYYMMDD) as {
+      sessionsCount: number;
+      dropInSessionsCount: number;
+      sessionsValue: number;
+      teacherShares: number;
+      schoolShare: number;
+    };
 
     const cashReceived = payments.reduce((acc, p) => acc + p.amount, 0);
+    const positiveCash = payments.filter((p) => p.amount > 0).reduce((acc, p) => acc + p.amount, 0);
+    const refundsTotal = payments.filter((p) => p.amount < 0).reduce((acc, p) => acc + p.amount, 0);
+    const dropInCash = payments
+      .filter((p) => p.type === 'session_dropin')
+      .reduce((acc, p) => acc + p.amount, 0);
 
     // Last 7 days relative to today
     const last7Days: Array<{ date: string; cashReceived: number; sessionsCount: number }> = [];
@@ -1713,78 +2409,121 @@ export class SchoolStore {
           .prepare('SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ?')
           .get(dayStr) as { cnt: number }
       ).cnt;
-      last7Days.push({ date: dayStr, cashReceived: dayPay, sessionsCount: dayAtt });
+      last7Days.push({
+        date: dayStr,
+        cashReceived: Math.round(dayPay * 100) / 100,
+        sessionsCount: dayAtt,
+      });
     }
+
+    const twoHourSummary = this.getTwoHourPaymentsSummary(dateYYYYMMDD, slotStartIso);
 
     return {
       date: dateYYYYMMDD,
       cashReceived: Math.round(cashReceived * 100) / 100,
+      positiveCash: Math.round(positiveCash * 100) / 100,
+      refundsTotal: Math.round(refundsTotal * 100) / 100,
+      dropInCash: Math.round(dropInCash * 100) / 100,
       sessionsCount: attAgg.sessionsCount,
+      dropInSessionsCount: attAgg.dropInSessionsCount,
       sessionsValue: Math.round(attAgg.sessionsValue * 100) / 100,
+      teacherShares: Math.round(attAgg.teacherShares * 100) / 100,
       schoolShare: Math.round(attAgg.schoolShare * 100) / 100,
       payments,
       last7Days,
+      twoHourSummary,
     };
   }
 
   getDailyAttendanceStats(dateYYYYMMDD: string) {
-    const attendances = this.db
-      .prepare(
-        `SELECT a.id,
-                a.studentId,
-                a.subscriptionId,
-                a.subjectId,
-                a.teacherId,
-                a.attendedAt,
-                a.teacherPayoutId,
-                st.fullName as studentName,
-                st.level as studentLevel,
-                subj.name as subjectName,
-                t.name as teacherName,
-                grp.name as groupName,
-                sub.remainingSessions,
-                sub.totalSessions
-         FROM attendances a
-         JOIN students st ON st.id = a.studentId
-         JOIN subscriptions sub ON sub.id = a.subscriptionId
-         JOIN subjects subj ON subj.id = a.subjectId
-         JOIN teachers t ON t.id = a.teacherId
-         LEFT JOIN groups grp ON grp.id = sub.groupId
-         WHERE substr(a.attendedAt, 1, 10) = ?
-         ORDER BY a.attendedAt DESC, a.id DESC`
-      )
-      .all(dateYYYYMMDD) as Array<{
-      id: number;
-      studentId: number;
-      subscriptionId: number;
-      subjectId: number;
-      teacherId: number;
-      attendedAt: string;
-      teacherPayoutId: number | null;
-      studentName: string;
-      studentLevel: Level;
-      subjectName: string;
-      teacherName: string;
-      groupName: string | null;
-      remainingSessions: number;
-      totalSessions: number;
-    }>;
+    const attendances = (
+      this.db
+        .prepare(
+          `SELECT a.id,
+                  a.studentId,
+                  a.subscriptionId,
+                  a.subjectId,
+                  a.teacherId,
+                  a.packageId,
+                  a.walkInStudentName,
+                  a.attendedAt,
+                  a.sessionValue,
+                  a.teacherPercentage,
+                  a.teacherPayoutId,
+                  COALESCE(st.fullName, a.walkInStudentName, 'تلميذ بالحصة') as studentName,
+                  st.level as studentLevel,
+                  subj.name as subjectName,
+                  t.name as teacherName,
+                  grp.name as groupName,
+                  pkg.name as packageName,
+                  sub.remainingSessions,
+                  sub.totalSessions
+           FROM attendances a
+           LEFT JOIN students st ON st.id = a.studentId
+           LEFT JOIN subscriptions sub ON sub.id = a.subscriptionId
+           JOIN subjects subj ON subj.id = a.subjectId
+           JOIN teachers t ON t.id = a.teacherId
+           LEFT JOIN groups grp ON grp.id = sub.groupId
+           LEFT JOIN packages pkg ON pkg.id = COALESCE(a.packageId, sub.packageId)
+           WHERE substr(a.attendedAt, 1, 10) = ?
+           ORDER BY a.attendedAt DESC, a.id DESC`
+        )
+        .all(dateYYYYMMDD) as Array<{
+        id: number;
+        studentId: number | null;
+        subscriptionId: number | null;
+        subjectId: number;
+        teacherId: number;
+        packageId: number | null;
+        walkInStudentName: string | null;
+        attendedAt: string;
+        sessionValue: number;
+        teacherPercentage: number;
+        teacherPayoutId: number | null;
+        studentName: string;
+        studentLevel: Level | null;
+        subjectName: string;
+        teacherName: string;
+        groupName: string | null;
+        packageName: string | null;
+        remainingSessions: number | null;
+        totalSessions: number | null;
+      }>
+    ).map((a) => ({
+      ...a,
+      isDropIn: a.subscriptionId === null,
+    }));
 
-    const uniqueStudents = new Set<number>();
+    const uniqueStudents = new Set<string>();
     const subjectMap = new Map<
       number,
-      { subjectId: number; subjectName: string; teacherName: string; count: number }
+      { subjectId: number; subjectName: string; teacherName: string; count: number; dropInCount: number }
     >();
 
+    let totalSessionsValue = 0;
+    let totalSchoolShare = 0;
+    let dropInCount = 0;
+
     for (const a of attendances) {
-      uniqueStudents.add(a.studentId);
+      uniqueStudents.add(
+        a.studentId ? `S:${a.studentId}` : `W:${(a.walkInStudentName || a.studentName || a.id)}`
+      );
+      totalSessionsValue = Math.round((totalSessionsValue + a.sessionValue) * 100) / 100;
+      totalSchoolShare =
+        Math.round(
+          (totalSchoolShare + a.sessionValue * (1 - a.teacherPercentage / 100)) * 100
+        ) / 100;
+      if (a.isDropIn) dropInCount += 1;
+
       const cur = subjectMap.get(a.subjectId) ?? {
         subjectId: a.subjectId,
         subjectName: a.subjectName,
         teacherName: a.teacherName,
         count: 0,
+        dropInCount: 0,
       };
       cur.count += 1;
+      if (a.isDropIn) cur.dropInCount += 1;
       subjectMap.set(a.subjectId, cur);
     }
 
@@ -1811,9 +2550,12 @@ export class SchoolStore {
     return {
       date: dateYYYYMMDD,
       totalAttendances: attendances.length,
+      dropInCount,
       uniqueStudentsCount: uniqueStudents.size,
       subjectsCount: subjectMap.size,
       notesCount,
+      totalSessionsValue,
+      totalSchoolShare,
       bySubject: Array.from(subjectMap.values()).sort((a, b) => b.count - a.count),
       last7Days,
       attendances,
@@ -2080,6 +2822,7 @@ export class SchoolStore {
       groups: this.db.prepare('SELECT * FROM groups').all(),
       students: this.db.prepare('SELECT * FROM students').all(),
       cards: this.db.prepare('SELECT * FROM cards').all(),
+      issued_barcodes: this.db.prepare('SELECT * FROM issued_barcodes').all(),
       subscriptions: this.db.prepare('SELECT * FROM subscriptions').all(),
       teacher_payouts: this.db.prepare('SELECT * FROM teacher_payouts').all(),
       attendances: this.db.prepare('SELECT * FROM attendances').all(),
@@ -2160,8 +2903,18 @@ export class SchoolStore {
         throw new Error('خطأ في روابط الاشتراكات');
       }
     }
-    for (const p of data.tables.payments as Array<{ subscriptionId: number; studentId: number }>) {
-      if (!subIds.has(p.subscriptionId) || !studentIds.has(p.studentId)) {
+    for (const p of data.tables.payments as Array<{
+      subscriptionId: number | null;
+      studentId: number | null;
+      packageId?: number | null;
+    }>) {
+      if (p.subscriptionId !== null && p.subscriptionId !== undefined && !subIds.has(p.subscriptionId)) {
+        throw new Error('خطأ في روابط المدفوعات');
+      }
+      if (p.studentId !== null && p.studentId !== undefined && !studentIds.has(p.studentId)) {
+        throw new Error('خطأ في روابط المدفوعات');
+      }
+      if (p.packageId !== null && p.packageId !== undefined && !packageIds.has(p.packageId)) {
         throw new Error('خطأ في روابط المدفوعات');
       }
     }
@@ -2177,6 +2930,7 @@ export class SchoolStore {
         'teacher_payouts',
         'subscriptions',
         'cards',
+        'issued_barcodes',
         'students',
         'groups',
         'packages',
@@ -2224,10 +2978,14 @@ export class SchoolStore {
         ['id', 'name', 'level', 'teacherId', 'createdAt'],
         data.tables!.subjects as Record<string, unknown>[]
       );
+      const pkgRows = (data.tables!.packages as Record<string, unknown>[]).map((p) => ({
+        ...p,
+        barcode: p.barcode || generatePackageEan13(Number(p.id)),
+      }));
       insertRows(
         'packages',
-        ['id', 'subjectId', 'name', 'sessionsCount', 'price', 'createdAt'],
-        data.tables!.packages as Record<string, unknown>[]
+        ['id', 'subjectId', 'name', 'sessionsCount', 'price', 'barcode', 'createdAt'],
+        pkgRows
       );
       insertRows(
         'groups',
@@ -2244,6 +3002,12 @@ export class SchoolStore {
         ['barcode', 'studentId', 'createdAt'],
         data.tables!.cards as Record<string, unknown>[]
       );
+      const subRows = (data.tables!.subscriptions as Record<string, unknown>[]).map((s) => ({
+        ...s,
+        status: s.status || 'active',
+        cancelledAt: s.cancelledAt ?? null,
+        refundedAmount: s.refundedAmount ?? 0,
+      }));
       insertRows(
         'subscriptions',
         [
@@ -2257,9 +3021,12 @@ export class SchoolStore {
           'remainingSessions',
           'price',
           'paidAmount',
+          'status',
+          'cancelledAt',
+          'refundedAmount',
           'createdAt',
         ],
-        data.tables!.subscriptions as Record<string, unknown>[]
+        subRows
       );
       insertRows(
         'teacher_payouts',
@@ -2274,6 +3041,9 @@ export class SchoolStore {
           'subscriptionId',
           'subjectId',
           'teacherId',
+          'packageId',
+          'walkInStudentName',
+          'paymentId',
           'attendedAt',
           'sessionValue',
           'teacherPercentage',
@@ -2283,7 +3053,7 @@ export class SchoolStore {
       );
       insertRows(
         'payments',
-        ['id', 'subscriptionId', 'studentId', 'amount', 'paidAt', 'type'],
+        ['id', 'subscriptionId', 'studentId', 'packageId', 'walkInStudentName', 'amount', 'paidAt', 'type'],
         data.tables!.payments as Record<string, unknown>[]
       );
       insertRows(
@@ -2310,6 +3080,41 @@ export class SchoolStore {
           data.tables!.observer_notes as Record<string, unknown>[]
         );
       }
+
+      if (Array.isArray(data.tables!.issued_barcodes)) {
+        insertRows(
+          'issued_barcodes',
+          ['barcode', 'sequenceNum', 'createdAt', 'printedAt'],
+          data.tables!.issued_barcodes as Record<string, unknown>[]
+        );
+      }
+
+      this.db.exec(`
+        INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt)
+        SELECT
+          barcode,
+          CASE
+            WHEN length(barcode) = 13 AND substr(barcode, 1, 3) = '200' AND substr(barcode, 4, 9) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+            THEN CAST(substr(barcode, 4, 9) AS INTEGER)
+            ELSE 0
+          END,
+          createdAt,
+          createdAt
+        FROM cards;
+
+        INSERT OR IGNORE INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt)
+        SELECT
+          barcode,
+          CASE
+            WHEN length(barcode) = 13 AND substr(barcode, 1, 3) = '200' AND substr(barcode, 4, 9) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+            THEN CAST(substr(barcode, 4, 9) AS INTEGER)
+            ELSE 0
+          END,
+          MIN(createdAt),
+          MIN(createdAt)
+        FROM subscriptions
+        GROUP BY barcode;
+      `);
 
       this.db.pragma('foreign_keys = ON');
     });

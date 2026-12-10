@@ -420,4 +420,197 @@ test('Daily attendance stats returns counts, unique students, subject breakdown,
   assert.equal(stats.last7Days.length, 7);
 });
 
+test('Printed and issued barcodes are permanently recorded and never regenerated even after student deletion or counter reset', () => {
+  const { store, pkg } = makeStore();
+
+  const batch1 = store.generateNewBarcodes(4);
+  assert.equal(batch1.length, 4);
+  assert.equal(new Set(batch1).size, 4);
+
+  const markRes = store.markBarcodesPrinted(batch1);
+  assert.equal(markRes.markedCount, 4);
+
+  // Register student with one of the printed cards, then delete student
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'تلميذ تجريبي',
+    parentPhone: '0661234567',
+    level: '1AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: batch1[0],
+  });
+  store.db.prepare('DELETE FROM students WHERE id = ?').run(reg.studentId);
+
+  // Even if app_meta.barcodeCounter were lowered, issued_barcodes prevents any reuse
+  store.db
+    .prepare("UPDATE app_meta SET value = '0' WHERE key = 'barcodeCounter'")
+    .run();
+
+  const batch2 = store.generateNewBarcodes(4);
+  for (const code of batch2) {
+    assert.equal(batch1.includes(code), false, `Barcode ${code} must never be regenerated`);
+  }
+
+  const regStats = store.getBarcodeRegistryStats();
+  assert.equal(regStats.totalIssued, 8);
+  assert.equal(regStats.totalPrinted, 4);
+  assert.equal(regStats.unprintedCount, 4);
+
+  // Backup export & import keeps issued_barcodes intact
+  const backup = store.exportBackupJson();
+  store.importBackupJson(backup);
+  const regStatsAfterImport = store.getBarcodeRegistryStats();
+  assert.equal(regStatsAfterImport.totalIssued, 8);
+  assert.equal(regStatsAfterImport.totalPrinted, 4);
+});
+
+test('Observer dashboard and 2-hour payments summary aggregate current 2-hour window payments accurately', () => {
+  const { store, pkg } = makeStore();
+  const [card] = store.generateNewBarcodes(1);
+
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'ياسين بوعلام',
+    parentPhone: '0661234567',
+    level: '2AS',
+    packageId: pkg.id,
+    paidAmount: 1500,
+    barcode: card,
+  });
+
+  store.settleCredit(reg.subscriptionId, 500);
+
+  const twoHour = store.getTwoHourPaymentsSummary();
+  assert.equal(twoHour.totalAmount, 2000);
+  assert.equal(twoHour.paymentsCount, 2);
+  assert.equal(twoHour.byType.registration, 1500);
+  assert.equal(twoHour.byType.credit_settlement, 500);
+  assert.equal(twoHour.payments.length, 2);
+
+  // Observer dashboard sees 2-hour payments summary and today's profits while director-only global finance remains null
+  const obsDash = store.getDashboardSummary(false);
+  assert.equal(obsDash.finance, null);
+  assert.equal(obsDash.twoHourPayments.totalAmount, 2000);
+  assert.equal(obsDash.twoHourPayments.paymentsCount, 2);
+  assert.equal(obsDash.todayStats.cashReceived, 2000);
+});
+
+test('Package barcode scan prompts for student name, records pay-per-session drop-in profit, and supports undo', () => {
+  const { store, t, pkg } = makeStore();
+  assert.equal(pkg.barcode.startsWith('201'), true);
+  assert.equal(isValidEan13(pkg.barcode), true);
+
+  const scanRes = store.scanAttendance({ barcode: pkg.barcode });
+  assert.equal(scanRes.status, 'package_session_prompt');
+  if (scanRes.status === 'package_session_prompt') {
+    assert.equal(scanRes.pkg.id, pkg.id);
+    assert.equal(scanRes.defaultSessionPrice, 500);
+  }
+
+  const dropIn = store.recordPackageSession({
+    packageId: pkg.id,
+    studentName: 'رامي بلقاسم',
+    clientMutationId: 'dropin-mut-1',
+  });
+  assert.equal(dropIn.status, 'package_session_success');
+  assert.equal(dropIn.amount, 500);
+  assert.equal(dropIn.attendance.isDropIn, true);
+  assert.equal(dropIn.attendance.subscriptionId, null);
+
+  // Idempotent retry
+  const dropInRetry = store.recordPackageSession({
+    packageId: pkg.id,
+    studentName: 'رامي بلقاسم',
+    clientMutationId: 'dropin-mut-1',
+  });
+  assert.equal(dropInRetry.attendance.id, dropIn.attendance.id);
+
+  // Verify Observer dashboard, DailyRevenue, DailyAttendanceStats, and teacher share
+  const obsDash = store.getDashboardSummary(false);
+  assert.equal(obsDash.todayStats.todayDropInCount, 1);
+  assert.equal(obsDash.todayStats.dropInCash, 500);
+  assert.equal(obsDash.todayStats.cashReceived, 500);
+  assert.equal(obsDash.todayStats.sessionsValue, 500);
+  assert.equal(obsDash.todayStats.teacherShares, 300);
+  assert.equal(obsDash.todayStats.schoolProfit, 200);
+  assert.equal(obsDash.twoHourPayments.totalAmount, 500);
+  assert.equal(obsDash.twoHourPayments.byType.session_dropin, 500);
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const rev = store.getDailyRevenue(todayStr);
+  assert.equal(rev.dropInCash, 500);
+  assert.equal(rev.dropInSessionsCount, 1);
+  assert.equal(rev.schoolShare, 200);
+
+  const stats = store.getDailyAttendanceStats(todayStr);
+  assert.equal(stats.totalAttendances, 1);
+  assert.equal(stats.dropInCount, 1);
+  assert.equal(stats.uniqueStudentsCount, 1);
+
+  const teacherProf = store.getTeacherProfile(t.id, true)!;
+  assert.equal(teacherProf.stats.unpaidAmount, 300);
+
+  // Undo deletes both the drop-in attendance and payment
+  store.undoAttendance(dropIn.attendance.id);
+  const revAfterUndo = store.getDailyRevenue(todayStr);
+  assert.equal(revAfterUndo.cashReceived, 0);
+  assert.equal(revAfterUndo.sessionsCount, 0);
+});
+
+test('Cancelling a subscription after 1 studied session records negative refund in current 2-hour window', () => {
+  const { store, t, pkg } = makeStore(); // 4 sessions = 2000 => 500 per session
+  const [card] = store.generateNewBarcodes(1);
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'عبد النور منصوري',
+    parentPhone: '0661234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: card,
+  });
+
+  // Backdate the initial registration payment by 4 hours so it belongs to a previous 2-hour window
+  const fourHoursAgo = new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString();
+  store.db
+    .prepare('UPDATE payments SET paidAt = ? WHERE subscriptionId = ?')
+    .run(fourHoursAgo, reg.subscriptionId);
+
+  // Student studies 1 session (500 دج deducted)
+  const att = store.scanAttendance({ subscriptionId: reg.subscriptionId });
+  assert.equal(att.status, 'success');
+
+  // Now student cancels subscription -> remaining 1500 دج refunded in current 2-hour window as -1500
+  const cancelRes = store.cancelSubscriptionWithRefund(reg.subscriptionId);
+  assert.equal(cancelRes.usedSessions, 1);
+  assert.equal(cancelRes.deductedAmount, 500);
+  assert.equal(cancelRes.refundAmount, 1500);
+  assert.equal(cancelRes.subscription.status, 'cancelled');
+  assert.equal(cancelRes.subscription.remainingSessions, 0);
+  assert.equal(cancelRes.refundPayment?.amount, -1500);
+  assert.equal(cancelRes.refundPayment?.type, 'refund');
+
+  // Current 2-hour window shows negative total (-1500)
+  const twoHour = store.getTwoHourPaymentsSummary();
+  assert.equal(twoHour.totalAmount, -1500);
+  assert.equal(twoHour.byType.refund, -1500);
+
+  // Observer dashboard shows negative 2-hour balance and no credit remaining on cancelled sub
+  const obsDash = store.getDashboardSummary(false);
+  assert.equal(obsDash.twoHourPayments.totalAmount, -1500);
+  assert.equal(obsDash.totalCredit, 0);
+
+  // Teacher still earns 60% of the 1 studied session (300 دج)
+  const teacherProf = store.getTeacherProfile(t.id, true)!;
+  assert.equal(teacherProf.stats.unpaidAmount, 300);
+
+  // Cancelled card can no longer be scanned for that cancelled sub
+  const postCancelScan = store.scanAttendance({ barcode: card });
+  assert.equal(postCancelScan.status, 'not_enrolled');
+});
+
+
+
+
 

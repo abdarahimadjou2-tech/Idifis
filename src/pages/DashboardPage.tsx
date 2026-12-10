@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  Banknote,
   CalendarCheck2,
   CheckCircle,
   ClipboardList,
@@ -7,6 +8,7 @@ import {
   ExternalLink,
   QrCode,
   Send,
+  TrendingUp,
   Undo2,
   UserPlus,
   Users,
@@ -14,7 +16,12 @@ import {
 import { PageKey } from '../components/AppLayout';
 import { apiRequest, openWhatsAppProtocol } from '../lib/api';
 import { buildWhatsAppDesktopUrl, formatArabicDateTime } from '../shared/rules';
-import { AttendanceRecord, MessageQueueItem, UserPublic } from '../shared/types';
+import {
+  AttendanceRecord,
+  MessageQueueItem,
+  TwoHourPaymentsSummary,
+  UserPublic,
+} from '../shared/types';
 
 interface DashboardData {
   studentCount: number;
@@ -23,6 +30,23 @@ interface DashboardData {
   expiredSubscriptionsCount: number;
   recentAttendances: AttendanceRecord[];
   pendingMessagesCount: number;
+  todayStats: {
+    todayAttendanceCount: number;
+    todayDropInCount: number;
+    cashReceived: number;
+    positiveCash: number;
+    refundsTotal: number;
+    dropInCash: number;
+    sessionsValue: number;
+    teacherShares: number;
+    schoolProfit: number;
+  };
+  twoHourPayments: {
+    periodLabel: string;
+    totalAmount: number;
+    paymentsCount: number;
+    byType: TwoHourPaymentsSummary['byType'];
+  };
   finance: {
     sessionsRevenue: number;
     cashCollected: number;
@@ -115,11 +139,13 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
     }
   };
 
+  const twoHourNegative = (data?.twoHourPayments.totalAmount ?? 0) < 0;
+
   return (
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-900">لوحة التحكم</h1>
-        <p className="text-sm text-slate-500 mt-0.5">نظرة عامة على نشاط المؤسسة</p>
+        <p className="text-sm text-slate-500 mt-0.5">نظرة عامة على نشاط المؤسسة وأرباح اليوم</p>
       </div>
 
       {/* Row 1 KPIs */}
@@ -157,29 +183,156 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
         </div>
       </div>
 
-      {/* Row 2 Finance KPIs (Director sees full figures; Observer sees operational notice) */}
+      {/* Today's Profits & Daily Stats Strip (Equal for both Observer & Director) */}
+      {data?.todayStats && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('daily_revenue')}
+            className="text-right bg-white rounded-2xl border border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(16,185,129,0.1)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-500">صافي مقبوضات اليوم</span>
+              <span className="text-[11px] font-bold text-emerald-700">التفاصيل ←</span>
+            </div>
+            <div
+              className={`text-2xl font-bold mt-1.5 tabular-nums ${
+                data.todayStats.cashReceived < 0 ? 'text-red-600' : 'text-emerald-700'
+              }`}
+            >
+              {data.todayStats.cashReceived.toLocaleString('fr-DZ')} دج
+            </div>
+            {data.todayStats.refundsTotal < 0 && (
+              <div className="text-[11px] font-bold text-red-600 mt-1 tabular-nums">
+                استرجاعات بالسالب: {data.todayStats.refundsTotal.toLocaleString('fr-DZ')} دج
+              </div>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('daily_revenue')}
+            className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-500">أرباح المدرسة اليوم</span>
+              <TrendingUp className="w-4 h-4 text-emerald-600" />
+            </div>
+            <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
+              {data.todayStats.schoolProfit.toLocaleString('fr-DZ')} دج
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              حصة الأساتذة اليوم: {data.todayStats.teacherShares.toLocaleString('fr-DZ')} دج
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('today_attendance')}
+            className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
+          >
+            <div className="text-xs font-semibold text-slate-500">قيمة الحصص المنجزة اليوم</div>
+            <div className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
+              {data.todayStats.sessionsValue.toLocaleString('fr-DZ')} دج
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              إجمالي الحصص اليوم: {data.todayStats.todayAttendanceCount}
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('daily_revenue')}
+            className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
+          >
+            <div className="text-xs font-semibold text-slate-500">مداخيل الدفع بالحصة اليوم</div>
+            <div className="text-2xl font-bold text-blue-700 mt-1.5 tabular-nums">
+              {data.todayStats.dropInCash.toLocaleString('fr-DZ')} دج
+            </div>
+            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+              عدد الحصص الفردية: {data.todayStats.todayDropInCount}
+            </div>
+          </button>
+        </div>
+      )}
+
+      {/* 2-Hour Payments Summary (Visible to both Observer & Director) */}
+      {data?.twoHourPayments && (
+        <button
+          type="button"
+          onClick={() => onNavigate('daily_revenue')}
+          className={`w-full text-right bg-white rounded-2xl border hover:bg-emerald-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(16,185,129,0.1)] flex flex-wrap items-center justify-between gap-4 ${
+            twoHourNegative
+              ? 'border-red-300 hover:border-red-400'
+              : 'border-emerald-200 hover:border-emerald-400'
+          }`}
+        >
+          <div className="flex items-center gap-3.5">
+            <div
+              className={`w-11 h-11 rounded-xl flex items-center justify-center shrink-0 ${
+                twoHourNegative ? 'bg-red-100 text-red-700' : 'bg-emerald-100 text-emerald-700'
+              }`}
+            >
+              <Banknote className="w-6 h-6" />
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-slate-500 flex items-center gap-2">
+                <span>إجمالي مدفوعات الساعتين</span>
+                <span className="text-blue-700 font-bold tabular-nums" dir="ltr">
+                  ({data.twoHourPayments.periodLabel})
+                </span>
+              </div>
+              <div
+                className={`text-2xl font-bold mt-0.5 tabular-nums ${
+                  twoHourNegative ? 'text-red-600' : 'text-emerald-700'
+                }`}
+              >
+                {data.twoHourPayments.totalAmount.toLocaleString('fr-DZ')} دج
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-xs font-bold">
+            {data.twoHourPayments.byType?.session_dropin > 0 && (
+              <span className="px-2.5 py-1 rounded-lg bg-blue-50 text-blue-800 border border-blue-200 tabular-nums">
+                بالحصة: +{data.twoHourPayments.byType.session_dropin.toLocaleString('fr-DZ')} دج
+              </span>
+            )}
+            {data.twoHourPayments.byType?.refund < 0 && (
+              <span className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 border border-red-200 tabular-nums">
+                استرجاع: {data.twoHourPayments.byType.refund.toLocaleString('fr-DZ')} دج
+              </span>
+            )}
+            <span className="text-slate-600 tabular-nums">
+              عدد العمليات: {data.twoHourPayments.paymentsCount}
+            </span>
+            <span className="text-emerald-700">توزيع الساعتين والأرباح ←</span>
+          </div>
+        </button>
+      )}
+
+      {/* Director Global Totals */}
       {user.role === 'director' && data?.finance && (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
           <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-            <div className="text-xs font-semibold text-slate-500">دخل الحصص المنجزة</div>
+            <div className="text-xs font-semibold text-slate-500">إجمالي دخل الحصص المنجزة</div>
             <div className="text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
               {data.finance.sessionsRevenue.toLocaleString('fr-DZ')} دج
             </div>
           </div>
           <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-            <div className="text-xs font-semibold text-slate-500">المحصّل نقدا</div>
+            <div className="text-xs font-semibold text-slate-500">إجمالي المحصّل نقدا</div>
             <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
               {data.finance.cashCollected.toLocaleString('fr-DZ')} دج
             </div>
           </div>
           <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-            <div className="text-xs font-semibold text-slate-500">مستحقات الأساتذة</div>
+            <div className="text-xs font-semibold text-slate-500">إجمالي مستحقات الأساتذة</div>
             <div className="text-2xl font-bold text-blue-700 mt-1.5 tabular-nums">
               {data.finance.teacherShares.toLocaleString('fr-DZ')} دج
             </div>
           </div>
           <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-            <div className="text-xs font-semibold text-slate-500">ربح المؤسسة</div>
+            <div className="text-xs font-semibold text-slate-500">إجمالي ربح المؤسسة</div>
             <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
               {data.finance.schoolProfit.toLocaleString('fr-DZ')} دج
             </div>
@@ -207,7 +360,14 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
               {data.recentAttendances.map((a) => (
                 <div key={a.id} className="py-2.5 flex items-center justify-between gap-3 text-sm">
                   <div className="min-w-0">
-                    <div className="font-semibold text-slate-900 truncate">{a.studentName}</div>
+                    <div className="font-semibold text-slate-900 flex items-center gap-2 truncate">
+                      <span className="truncate">{a.studentName}</span>
+                      {a.isDropIn && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-bold shrink-0">
+                          دفع بالحصة
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-slate-500 truncate">{a.subjectName}</div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">

@@ -10,6 +10,7 @@ import { parseObserverScanPayload } from '../shared/rules';
 import { UserPublic } from '../shared/types';
 import { TopCreditStrip } from './AppLayout';
 import { CameraQrModal } from './CameraQrModal';
+import { PWAInstallButton } from './PWAInstallButton';
 import { SchoolLogo } from './SchoolLogo';
 
 interface AuthScreensProps {
@@ -281,6 +282,9 @@ export function AuthScreens({
             <p className="text-xs font-semibold tracking-wider text-blue-700 mt-0.5">
               ECOLE EDIFICE LAKHDARIA
             </p>
+            <div className="mt-3">
+              <PWAInstallButton />
+            </div>
           </div>
 
           {showObserverPairing ? (

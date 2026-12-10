@@ -8,6 +8,7 @@ import {
   buildWhatsAppDesktopUrl,
   calculateCredit,
   calculateSessionValue,
+  calculateSubscriptionCancelRefund,
   calculateTeacherShare,
   canRenewSubscription,
   checkObserverNoteCooldown,
@@ -17,6 +18,7 @@ import {
   formatTwoHourPeriodLabel,
   formatWhatsAppJid,
   generateEan13,
+  generatePackageEan13,
   isValidAlgerianPhone,
   isValidEan13,
   parseObserverScanPayload,
@@ -257,5 +259,43 @@ test('Observer 2-hour period formatting and cooldown enforcement', () => {
   assert.equal(blocked.remainingMs, 30 * 60 * 1000);
   assert.equal(checkObserverNoteCooldown(t0.toISOString(), 'observer', t2).canCreate, true);
   assert.equal(checkObserverNoteCooldown(t0.toISOString(), 'director', t1).canCreate, true);
+});
+
+test('Package EAN-13 barcode generation and subscription cancellation refund calculation', () => {
+  const pkgBarcode = generatePackageEan13(7);
+  assert.equal(pkgBarcode.startsWith('201'), true);
+  assert.equal(pkgBarcode.length, 13);
+  assert.equal(isValidEan13(pkgBarcode), true);
+
+  // Paid 2000 for 4 sessions, studied 1 session -> 500 deducted, 1500 refunded
+  const refundCalc = calculateSubscriptionCancelRefund({
+    price: 2000,
+    paidAmount: 2000,
+    totalSessions: 4,
+    remainingSessions: 3,
+  });
+  assert.equal(refundCalc.usedSessions, 1);
+  assert.equal(refundCalc.sessionValue, 500);
+  assert.equal(refundCalc.deductedAmount, 500);
+  assert.equal(refundCalc.refundAmount, 1500);
+  assert.equal(refundCalc.netPaidAfterRefund, 500);
+
+  // Cancelled subscriptions should be excluded by scan resolution and allow new renewal
+  const cancelledSub: Subscription = {
+    id: 50,
+    studentId: 1,
+    subjectId: 10,
+    packageId: 1,
+    groupId: null,
+    barcode: '2000000000018',
+    totalSessions: 4,
+    remainingSessions: 3,
+    price: 500,
+    paidAmount: 500,
+    status: 'cancelled',
+    createdAt: '',
+  };
+  assert.equal(resolveSubscriptionForScan([cancelledSub], new Map()).kind, 'none');
+  assert.equal(canRenewSubscription([cancelledSub]), true);
 });
 
