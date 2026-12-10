@@ -1,6 +1,9 @@
 import React from 'react';
 import {
+  ArrowRight,
   BarChart3,
+  CalendarCheck2,
+  ClipboardList,
   CreditCard,
   GraduationCap,
   LayoutDashboard,
@@ -22,6 +25,8 @@ export type PageKey =
   | 'students'
   | 'student_profile'
   | 'scanner'
+  | 'today_attendance'
+  | 'notes'
   | 'credits'
   | 'teachers'
   | 'teacher_profile'
@@ -33,6 +38,8 @@ interface AppLayoutProps {
   user: UserPublic;
   activePage: PageKey;
   onNavigate: (page: PageKey) => void;
+  canGoBack?: boolean;
+  onGoBack?: () => void;
   onLogout: () => void;
   pendingMessagesCount: number;
   offlineQueueCount: number;
@@ -52,6 +59,8 @@ export function AppLayout({
   user,
   activePage,
   onNavigate,
+  canGoBack,
+  onGoBack,
   onLogout,
   pendingMessagesCount,
   offlineQueueCount,
@@ -70,6 +79,8 @@ export function AppLayout({
     { key: 'register', label: 'تسجيل تلميذ', icon: UserPlus },
     { key: 'students', label: 'التلاميذ', icon: Users },
     { key: 'scanner', label: 'ماسح الحضور', icon: QrCode },
+    { key: 'today_attendance', label: 'حضور اليوم', icon: CalendarCheck2 },
+    { key: 'notes', label: 'ملاحظات المراقبين', icon: ClipboardList },
     { key: 'credits', label: 'الكريدي', icon: CreditCard },
     { key: 'teachers', label: 'الأساتذة', icon: GraduationCap },
     { key: 'daily_revenue', label: 'مداخيل اليوم', icon: BarChart3, directorOnly: true },
@@ -99,6 +110,17 @@ export function AppLayout({
 
       <header className="bg-white border-b border-blue-100 px-6 py-3 flex items-center justify-between gap-4 no-print">
         <div className="flex items-center gap-3 shrink-0">
+          {canGoBack && onGoBack && (
+            <button
+              type="button"
+              onClick={onGoBack}
+              title="رجوع للخلف"
+              className="px-3 py-1.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <ArrowRight className="w-4 h-4" />
+              <span>رجوع</span>
+            </button>
+          )}
           <SchoolLogo size="md" />
           <div>
             <div className="font-display text-lg font-bold text-slate-900 leading-tight whitespace-nowrap">

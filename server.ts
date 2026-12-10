@@ -316,6 +316,108 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.post('/api/attendances/:id/undo', requireAuth, (req, res) => {
+    try {
+      const result = store.undoAttendance(Number(req.params.id));
+      broadcastDataChanged('attendance');
+      res.json(result);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.patch('/api/attendances/:id', requireAuth, (req, res) => {
+    try {
+      const { subscriptionId } = req.body as { subscriptionId: number };
+      const updated = store.updateAttendanceSubscription(
+        Number(req.params.id),
+        Number(subscriptionId)
+      );
+      broadcastDataChanged('attendance');
+      res.json(updated);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.patch('/api/subscriptions/:id', requireAuth, (req, res) => {
+    try {
+      const { remainingSessions, totalSessions, groupId } = req.body as {
+        remainingSessions?: number;
+        totalSessions?: number;
+        groupId?: number | null;
+      };
+      const updated = store.updateSubscriptionDetails(Number(req.params.id), {
+        remainingSessions,
+        totalSessions,
+        groupId,
+      });
+      broadcastDataChanged('subscriptions');
+      res.json(updated);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.get('/api/notes', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const notes = store.listObserverNotes();
+      const quota = store.getObserverNoteQuota(req.user!.userId, req.user!.role);
+      res.json({ notes, quota });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/notes', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const note = store.createObserverNote(req.user!, req.body || {});
+      broadcastDataChanged('notes');
+      res.json(note);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.patch('/api/notes/:id', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const { content } = (req.body || {}) as { content?: string };
+      const updated = store.updateObserverNote(
+        Number(req.params.id),
+        req.user!,
+        String(content ?? '')
+      );
+      broadcastDataChanged('notes');
+      res.json(updated);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.delete('/api/notes/:id', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      store.deleteObserverNote(Number(req.params.id), req.user!);
+      broadcastDataChanged('notes');
+      res.json({ ok: true });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.get('/api/attendance/daily', requireAuth, (req, res) => {
+    try {
+      const dateParam =
+        (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
+        return;
+      }
+      res.json(store.getDailyAttendanceStats(dateParam));
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.get('/api/credits', requireAuth, (_req, res) => {
     try {
       res.json(store.listCredits());

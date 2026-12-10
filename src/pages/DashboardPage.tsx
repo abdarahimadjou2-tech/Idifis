@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  CalendarCheck2,
   CheckCircle,
+  ClipboardList,
   CreditCard,
   ExternalLink,
   QrCode,
   Send,
+  Undo2,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -43,6 +46,8 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
   const [waConnected, setWaConnected] = useState(false);
   const [waAutoSend, setWaAutoSend] = useState(false);
   const [sendingId, setSendingId] = useState<number | null>(null);
+  const [confirmUndoId, setConfirmUndoId] = useState<number | null>(null);
+  const [undoBusyId, setUndoBusyId] = useState<number | null>(null);
 
   const loadData = useCallback(async () => {
     try {
@@ -96,6 +101,20 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
     }
   };
 
+  const handleUndoAttendance = async (attendanceId: number) => {
+    setUndoBusyId(attendanceId);
+    try {
+      await apiRequest(`/api/attendances/${attendanceId}/undo`, { method: 'POST' });
+      setConfirmUndoId(null);
+      notify('success', 'تم التراجع عن تسجيل الحضور وإرجاع الحصة للرصيد');
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر التراجع عن الحضور');
+    } finally {
+      setUndoBusyId(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -111,12 +130,19 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
             {data?.studentCount ?? '—'}
           </div>
         </div>
-        <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-          <div className="text-xs font-semibold text-slate-500">حضور اليوم</div>
+        <button
+          type="button"
+          onClick={() => onNavigate('today_attendance')}
+          className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/40 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-500">حضور اليوم</span>
+            <span className="text-[11px] font-bold text-blue-700">الإحصائيات والكل ←</span>
+          </div>
           <div className="text-2xl font-bold text-blue-700 mt-1.5 tabular-nums">
             {data?.todayAttendanceCount ?? '—'}
           </div>
-        </div>
+        </button>
         <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
           <div className="text-xs font-semibold text-slate-500">مجموع الكريدي</div>
           <div className="text-2xl font-bold text-red-600 mt-1.5 tabular-nums">
@@ -164,7 +190,16 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
       {/* Two columns: Recent Attendances & Quick Actions */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-          <h2 className="font-display text-lg font-bold text-slate-900 mb-4">آخر عمليات الحضور</h2>
+          <div className="flex items-center justify-between gap-2 mb-4">
+            <h2 className="font-display text-lg font-bold text-slate-900">آخر عمليات الحضور</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate('today_attendance')}
+              className="text-xs font-bold text-blue-700 hover:underline"
+            >
+              عرض حضور اليوم والإحصائيات
+            </button>
+          </div>
           {!data || data.recentAttendances.length === 0 ? (
             <div className="text-sm text-slate-500 py-8 text-center">لا يوجد</div>
           ) : (
@@ -175,8 +210,40 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
                     <div className="font-semibold text-slate-900 truncate">{a.studentName}</div>
                     <div className="text-xs text-slate-500 truncate">{a.subjectName}</div>
                   </div>
-                  <div className="text-xs text-slate-500 shrink-0 tabular-nums">
-                    {formatArabicDateTime(a.attendedAt)}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div className="text-xs text-slate-500 tabular-nums">
+                      {formatArabicDateTime(a.attendedAt)}
+                    </div>
+                    {a.teacherPayoutId === null &&
+                      (confirmUndoId === a.id ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={undoBusyId === a.id}
+                            onClick={() => handleUndoAttendance(a.id)}
+                            className="px-2 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold"
+                          >
+                            تأكيد
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmUndoId(null)}
+                            className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold"
+                          >
+                            إلغاء
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndoId(a.id)}
+                          title="تراجع عن الدخول"
+                          className="px-2 py-1 rounded-lg text-red-600 hover:bg-red-50 border border-red-100 text-[11px] font-semibold flex items-center gap-1"
+                        >
+                          <Undo2 className="w-3 h-3" />
+                          <span>تراجع</span>
+                        </button>
+                      ))}
                   </div>
                 </div>
               ))}
@@ -218,6 +285,22 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
             >
               <Users className="w-5 h-5 text-blue-700 shrink-0" />
               <span>قائمة التلاميذ</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('today_attendance')}
+              className="flex items-center gap-3 px-4 py-3.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-semibold text-sm transition-colors"
+            >
+              <CalendarCheck2 className="w-5 h-5 text-blue-700 shrink-0" />
+              <span>حضور اليوم والإحصائيات</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('notes')}
+              className="flex items-center gap-3 px-4 py-3.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-900 border border-blue-200 font-semibold text-sm transition-colors"
+            >
+              <ClipboardList className="w-5 h-5 text-blue-700 shrink-0" />
+              <span>ملاحظات المراقبين (كل ساعتين)</span>
             </button>
           </div>
         </section>

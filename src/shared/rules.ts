@@ -308,3 +308,36 @@ export function pickPreferredLanUrl(lanAddresses: string[], fallbackOrigin: stri
   return preferred || fallbackOrigin;
 }
 
+export const OBSERVER_NOTE_INTERVAL_MS = 2 * 60 * 60 * 1000;
+
+export function formatTwoHourPeriodLabel(dateInput: Date | string = new Date()): string {
+  const d = typeof dateInput === 'string' ? new Date(dateInput) : dateInput;
+  const startHour = Math.floor(d.getHours() / 2) * 2;
+  const endHour = (startHour + 2) % 24;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(startHour)}:00 - ${pad(endHour)}:00`;
+}
+
+export function checkObserverNoteCooldown(
+  lastNoteCreatedAt: string | null,
+  role: 'director' | 'observer',
+  now: Date = new Date()
+): { canCreate: boolean; remainingMs: number; nextAvailableAt: string | null } {
+  if (role === 'director' || !lastNoteCreatedAt) {
+    return { canCreate: true, remainingMs: 0, nextAvailableAt: null };
+  }
+  const lastMs = new Date(lastNoteCreatedAt).getTime();
+  if (!Number.isFinite(lastMs)) {
+    return { canCreate: true, remainingMs: 0, nextAvailableAt: null };
+  }
+  const elapsed = now.getTime() - lastMs;
+  if (elapsed >= OBSERVER_NOTE_INTERVAL_MS) {
+    return { canCreate: true, remainingMs: 0, nextAvailableAt: null };
+  }
+  const remainingMs = OBSERVER_NOTE_INTERVAL_MS - elapsed;
+  return {
+    canCreate: false,
+    remainingMs,
+    nextAvailableAt: new Date(lastMs + OBSERVER_NOTE_INTERVAL_MS).toISOString(),
+  };
+}

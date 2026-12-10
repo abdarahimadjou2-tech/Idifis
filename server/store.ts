@@ -6,11 +6,14 @@ import {
   calculateSessionValue,
   calculateTeacherShare,
   canRenewSubscription,
+  checkObserverNoteCooldown,
   extractCounterFrom200Barcode,
   filterUnpaidAttendancesForMonth,
+  formatTwoHourPeriodLabel,
   generateEan13,
   isValidAlgerianPhone,
   isValidLevel,
+  OBSERVER_NOTE_INTERVAL_MS,
   resolveSubscriptionForScan,
   validateCardAssignment,
 } from '../src/shared/rules';
@@ -20,6 +23,9 @@ import {
   Level,
   MessageQueueItem,
   MessageStatus,
+  ObserverNote,
+  ObserverNoteCategory,
+  ObserverNoteQuotaStatus,
   PackageItem,
   PaymentRecord,
   ScanOutcome,
@@ -917,6 +923,224 @@ export class SchoolStore {
     return tx();
   }
 
+  undoAttendance(attendanceId: number): {
+    attendanceId: number;
+    studentId: number;
+    subscription: Subscription | null;
+  } {
+    const tx = this.db.transaction(() => {
+      const att = this.db
+        .prepare('SELECT * FROM attendances WHERE id = ?')
+        .get(attendanceId) as AttendanceRecord | undefined;
+      if (!att) {
+        throw new Error('عملية الحضور غير موجودة');
+      }
+      if (att.teacherPayoutId !== null) {
+        throw new Error('لا يمكن التراجع عن حضور تمت تسويته مع الأستاذ مسبقا');
+      }
+
+      // Cancel unsent or failed queued messages linked to this mistaken attendance
+      this.db
+        .prepare(
+          "DELETE FROM message_queue WHERE attendanceId = ? AND status IN ('pending', 'failed')"
+        )
+        .run(attendanceId);
+      this.db
+        .prepare('UPDATE message_queue SET attendanceId = NULL WHERE attendanceId = ?')
+        .run(attendanceId);
+
+      this.db.prepare('DELETE FROM attendances WHERE id = ?').run(attendanceId);
+
+      this.db
+        .prepare(
+          'UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ?'
+        )
+        .run(att.subscriptionId);
+
+      const updatedSub =
+        this.getEnrichedSubscriptions('WHERE sub.id = ?', [att.subscriptionId])[0] ?? null;
+
+      return {
+        attendanceId,
+        studentId: att.studentId,
+        subscription: updatedSub,
+      };
+    });
+
+    return tx();
+  }
+
+  updateAttendanceSubscription(attendanceId: number, newSubscriptionId: number): AttendanceRecord {
+    const tx = this.db.transaction(() => {
+      const att = this.db
+        .prepare('SELECT * FROM attendances WHERE id = ?')
+        .get(attendanceId) as AttendanceRecord | undefined;
+      if (!att) {
+        throw new Error('عملية الحضور غير موجودة');
+      }
+      if (att.teacherPayoutId !== null) {
+        throw new Error('لا يمكن تعديل حضور تمت تسويته مع الأستاذ مسبقا');
+      }
+
+      if (att.subscriptionId === newSubscriptionId) {
+        const current = this.db
+          .prepare(
+            `SELECT a.*, st.fullName as studentName, subj.name as subjectName, t.name as teacherName
+             FROM attendances a
+             JOIN students st ON st.id = a.studentId
+             JOIN subjects subj ON subj.id = a.subjectId
+             JOIN teachers t ON t.id = a.teacherId
+             WHERE a.id = ?`
+          )
+          .get(attendanceId) as AttendanceRecord;
+        return current;
+      }
+
+      const newSub = this.db
+        .prepare('SELECT * FROM subscriptions WHERE id = ?')
+        .get(newSubscriptionId) as Subscription | undefined;
+      if (!newSub) {
+        throw new Error('الاشتراك المختار غير موجود');
+      }
+      if (newSub.studentId !== att.studentId) {
+        throw new Error('الاشتراك المختار لا يتبع نفس التلميذ');
+      }
+      if (newSub.remainingSessions <= 0) {
+        throw new Error('رصيد الحصص في هذا الاشتراك منتهٍ');
+      }
+
+      const subject = this.db
+        .prepare(
+          `SELECT s.*, t.percentage as teacherPercentage, t.name as teacherName
+           FROM subjects s JOIN teachers t ON t.id = s.teacherId
+           WHERE s.id = ?`
+        )
+        .get(newSub.subjectId) as Subject & { teacherPercentage: number; teacherName: string };
+      if (!subject) {
+        throw new Error('المادة غير موجودة');
+      }
+
+      // Restore 1 session to old subscription and deduct 1 from new subscription
+      this.db
+        .prepare(
+          'UPDATE subscriptions SET remainingSessions = MIN(totalSessions, remainingSessions + 1) WHERE id = ?'
+        )
+        .run(att.subscriptionId);
+
+      const newRemaining = newSub.remainingSessions - 1;
+      this.db
+        .prepare('UPDATE subscriptions SET remainingSessions = ? WHERE id = ?')
+        .run(newRemaining, newSub.id);
+
+      const sessionValue = calculateSessionValue(newSub.price, newSub.totalSessions);
+      this.db
+        .prepare(
+          `UPDATE attendances
+           SET subscriptionId = ?, subjectId = ?, teacherId = ?, sessionValue = ?, teacherPercentage = ?
+           WHERE id = ?`
+        )
+        .run(
+          newSub.id,
+          newSub.subjectId,
+          subject.teacherId,
+          sessionValue,
+          subject.teacherPercentage,
+          attendanceId
+        );
+
+      const student = this.db
+        .prepare('SELECT fullName FROM students WHERE id = ?')
+        .get(att.studentId) as { fullName: string };
+      const studentSubs = this.db
+        .prepare('SELECT price, paidAmount FROM subscriptions WHERE studentId = ?')
+        .all(att.studentId) as Array<{ price: number; paidAmount: number }>;
+      const totalStudentCredit = studentSubs.reduce(
+        (acc, s) => acc + calculateCredit(s.price, s.paidAmount),
+        0
+      );
+
+      const updatedMsgBody = buildAttendanceMessageText({
+        studentName: student.fullName,
+        subjectName: subject.name,
+        attendedAt: att.attendedAt,
+        remainingSessions: newRemaining,
+        totalSessions: newSub.totalSessions,
+        creditRemaining: totalStudentCredit,
+      });
+
+      this.db
+        .prepare("UPDATE message_queue SET body = ? WHERE attendanceId = ? AND status = 'pending'")
+        .run(updatedMsgBody, attendanceId);
+
+      return {
+        ...att,
+        subscriptionId: newSub.id,
+        subjectId: newSub.subjectId,
+        teacherId: subject.teacherId,
+        sessionValue,
+        teacherPercentage: subject.teacherPercentage,
+        studentName: student.fullName,
+        subjectName: subject.name,
+        teacherName: subject.teacherName,
+      };
+    });
+
+    return tx();
+  }
+
+  updateSubscriptionDetails(
+    subscriptionId: number,
+    input: { remainingSessions?: number; totalSessions?: number; groupId?: number | null }
+  ): Subscription {
+    const tx = this.db.transaction(() => {
+      const sub = this.db
+        .prepare('SELECT * FROM subscriptions WHERE id = ?')
+        .get(subscriptionId) as Subscription | undefined;
+      if (!sub) {
+        throw new Error('الاشتراك غير موجود');
+      }
+
+      const nextTotal =
+        input.totalSessions !== undefined ? Number(input.totalSessions) : sub.totalSessions;
+      if (!Number.isInteger(nextTotal) || nextTotal <= 0) {
+        throw new Error('إجمالي الحصص يجب أن يكون عددا صحيحا موجبا');
+      }
+
+      const nextRemaining =
+        input.remainingSessions !== undefined
+          ? Number(input.remainingSessions)
+          : Math.min(sub.remainingSessions, nextTotal);
+      if (!Number.isInteger(nextRemaining) || nextRemaining < 0 || nextRemaining > nextTotal) {
+        throw new Error(`الحصص المتبقية يجب أن تكون بين 0 و ${nextTotal}`);
+      }
+
+      let nextGroupId: number | null = sub.groupId;
+      if (input.groupId !== undefined) {
+        if (input.groupId === null) {
+          nextGroupId = null;
+        } else {
+          const grp = this.db
+            .prepare('SELECT id FROM groups WHERE id = ? AND subjectId = ?')
+            .get(Number(input.groupId), sub.subjectId);
+          if (!grp) {
+            throw new Error('القسم المختار لا يتبع هذه المادة');
+          }
+          nextGroupId = Number(input.groupId);
+        }
+      }
+
+      this.db
+        .prepare(
+          'UPDATE subscriptions SET totalSessions = ?, remainingSessions = ?, groupId = ? WHERE id = ?'
+        )
+        .run(nextTotal, nextRemaining, nextGroupId, subscriptionId);
+
+      return this.getEnrichedSubscriptions('WHERE sub.id = ?', [subscriptionId])[0];
+    });
+
+    return tx();
+  }
+
   renewSubscription(input: {
     oldSubscriptionId: number;
     packageId: number;
@@ -1503,6 +1727,99 @@ export class SchoolStore {
     };
   }
 
+  getDailyAttendanceStats(dateYYYYMMDD: string) {
+    const attendances = this.db
+      .prepare(
+        `SELECT a.id,
+                a.studentId,
+                a.subscriptionId,
+                a.subjectId,
+                a.teacherId,
+                a.attendedAt,
+                a.teacherPayoutId,
+                st.fullName as studentName,
+                st.level as studentLevel,
+                subj.name as subjectName,
+                t.name as teacherName,
+                grp.name as groupName,
+                sub.remainingSessions,
+                sub.totalSessions
+         FROM attendances a
+         JOIN students st ON st.id = a.studentId
+         JOIN subscriptions sub ON sub.id = a.subscriptionId
+         JOIN subjects subj ON subj.id = a.subjectId
+         JOIN teachers t ON t.id = a.teacherId
+         LEFT JOIN groups grp ON grp.id = sub.groupId
+         WHERE substr(a.attendedAt, 1, 10) = ?
+         ORDER BY a.attendedAt DESC, a.id DESC`
+      )
+      .all(dateYYYYMMDD) as Array<{
+      id: number;
+      studentId: number;
+      subscriptionId: number;
+      subjectId: number;
+      teacherId: number;
+      attendedAt: string;
+      teacherPayoutId: number | null;
+      studentName: string;
+      studentLevel: Level;
+      subjectName: string;
+      teacherName: string;
+      groupName: string | null;
+      remainingSessions: number;
+      totalSessions: number;
+    }>;
+
+    const uniqueStudents = new Set<number>();
+    const subjectMap = new Map<
+      number,
+      { subjectId: number; subjectName: string; teacherName: string; count: number }
+    >();
+
+    for (const a of attendances) {
+      uniqueStudents.add(a.studentId);
+      const cur = subjectMap.get(a.subjectId) ?? {
+        subjectId: a.subjectId,
+        subjectName: a.subjectName,
+        teacherName: a.teacherName,
+        count: 0,
+      };
+      cur.count += 1;
+      subjectMap.set(a.subjectId, cur);
+    }
+
+    const notesCount = (
+      this.db
+        .prepare('SELECT COUNT(*) as cnt FROM observer_notes WHERE substr(createdAt, 1, 10) = ?')
+        .get(dateYYYYMMDD) as { cnt: number }
+    ).cnt;
+
+    const last7Days: Array<{ date: string; attendancesCount: number }> = [];
+    const base = new Date();
+    for (let i = 6; i >= 0; i--) {
+      const d = new Date(base);
+      d.setDate(base.getDate() - i);
+      const dayStr = this.todayPrefix(d);
+      const dayAtt = (
+        this.db
+          .prepare('SELECT COUNT(*) as cnt FROM attendances WHERE substr(attendedAt, 1, 10) = ?')
+          .get(dayStr) as { cnt: number }
+      ).cnt;
+      last7Days.push({ date: dayStr, attendancesCount: dayAtt });
+    }
+
+    return {
+      date: dateYYYYMMDD,
+      totalAttendances: attendances.length,
+      uniqueStudentsCount: uniqueStudents.size,
+      subjectsCount: subjectMap.size,
+      notesCount,
+      bySubject: Array.from(subjectMap.values()).sort((a, b) => b.count - a.count),
+      last7Days,
+      attendances,
+    };
+  }
+
   getAdminFinanceOverview() {
     const summary = this.getDashboardSummary(true);
     const unpaidTeachers = this.db
@@ -1550,6 +1867,206 @@ export class SchoolStore {
       .run(dirPath.trim());
   }
 
+  // ================= OBSERVER NOTES (EVERY 2 HOURS) =================
+
+  private hydrateObserverNote(row: ObserverNote): ObserverNote {
+    return row;
+  }
+
+  listObserverNotes(limit = 120): ObserverNote[] {
+    const rows = this.db
+      .prepare(
+        `SELECT n.*,
+                st.fullName as studentName,
+                CASE
+                  WHEN grp.id IS NOT NULL THEN (subj.name || ' - ' || grp.name)
+                  ELSE NULL
+                END as groupName
+         FROM observer_notes n
+         LEFT JOIN students st ON st.id = n.studentId
+         LEFT JOIN groups grp ON grp.id = n.groupId
+         LEFT JOIN subjects subj ON subj.id = grp.subjectId
+         ORDER BY n.createdAt DESC, n.id DESC
+         LIMIT ?`
+      )
+      .all(limit) as ObserverNote[];
+    return rows.map((r) => this.hydrateObserverNote(r));
+  }
+
+  getObserverNoteQuota(userId: number, role: UserRole, now = new Date()): ObserverNoteQuotaStatus {
+    const latest = this.db
+      .prepare(
+        `SELECT n.*,
+                st.fullName as studentName,
+                CASE
+                  WHEN grp.id IS NOT NULL THEN (subj.name || ' - ' || grp.name)
+                  ELSE NULL
+                END as groupName
+         FROM observer_notes n
+         LEFT JOIN students st ON st.id = n.studentId
+         LEFT JOIN groups grp ON grp.id = n.groupId
+         LEFT JOIN subjects subj ON subj.id = grp.subjectId
+         WHERE n.authorId = ?
+         ORDER BY n.createdAt DESC, n.id DESC
+         LIMIT 1`
+      )
+      .get(userId) as ObserverNote | undefined;
+
+    const cooldown = checkObserverNoteCooldown(latest?.createdAt ?? null, role, now);
+    return {
+      canCreateNow: cooldown.canCreate,
+      cooldownMinutesRemaining: Math.ceil(cooldown.remainingMs / 60000),
+      nextAvailableAt: cooldown.nextAvailableAt,
+      currentPeriodLabel: formatTwoHourPeriodLabel(now),
+      latestOwnNote: latest ?? null,
+    };
+  }
+
+  createObserverNote(
+    actor: { userId: number; name: string; role: UserRole },
+    input: {
+      category?: ObserverNoteCategory;
+      content?: string;
+      studentId?: number | null;
+      groupId?: number | null;
+    },
+    now = new Date()
+  ): ObserverNote {
+    const category = (input.category ?? 'general') as ObserverNoteCategory;
+    if (!['general', 'student', 'group'].includes(category)) {
+      throw new Error('تصنيف الملاحظة غير صالح');
+    }
+
+    const content = (input.content ?? '').trim();
+    if (content.length < 2) {
+      throw new Error('أدخل نص الملاحظة');
+    }
+
+    let studentId: number | null = null;
+    if (category === 'student') {
+      if (!input.studentId) throw new Error('اختر التلميذ المعني بالملاحظة');
+      const st = this.db.prepare('SELECT id FROM students WHERE id = ?').get(Number(input.studentId));
+      if (!st) throw new Error('التلميذ غير موجود');
+      studentId = Number(input.studentId);
+    }
+
+    let groupId: number | null = null;
+    if (category === 'group') {
+      if (!input.groupId) throw new Error('اختر الفوج أو الحصة المعنية بالملاحظة');
+      const grp = this.db.prepare('SELECT id FROM groups WHERE id = ?').get(Number(input.groupId));
+      if (!grp) throw new Error('الفوج غير موجود');
+      groupId = Number(input.groupId);
+    }
+
+    const quota = this.getObserverNoteQuota(actor.userId, actor.role, now);
+    if (!quota.canCreateNow) {
+      throw new Error(
+        `يمكن للمراقب إضافة ملاحظة جديدة كل ساعتين فقط — متبقي ${quota.cooldownMinutesRemaining} دقيقة (يمكنك تعديل ملاحظتك الحالية)`
+      );
+    }
+
+    const nowIso = now.toISOString();
+    const periodLabel = formatTwoHourPeriodLabel(now);
+
+    const info = this.db
+      .prepare(
+        `INSERT INTO observer_notes
+         (authorId, authorName, authorRole, category, studentId, groupId, periodLabel, content, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        actor.userId,
+        actor.name,
+        actor.role,
+        category,
+        studentId,
+        groupId,
+        periodLabel,
+        content,
+        nowIso,
+        nowIso
+      );
+
+    return this.db
+      .prepare(
+        `SELECT n.*,
+                st.fullName as studentName,
+                CASE
+                  WHEN grp.id IS NOT NULL THEN (subj.name || ' - ' || grp.name)
+                  ELSE NULL
+                END as groupName
+         FROM observer_notes n
+         LEFT JOIN students st ON st.id = n.studentId
+         LEFT JOIN groups grp ON grp.id = n.groupId
+         LEFT JOIN subjects subj ON subj.id = grp.subjectId
+         WHERE n.id = ?`
+      )
+      .get(Number(info.lastInsertRowid)) as ObserverNote;
+  }
+
+  updateObserverNote(
+    noteId: number,
+    actor: { userId: number; role: UserRole },
+    content: string,
+    now = new Date()
+  ): ObserverNote {
+    const clean = (content ?? '').trim();
+    if (clean.length < 2) {
+      throw new Error('أدخل نص الملاحظة');
+    }
+
+    const existing = this.db
+      .prepare('SELECT * FROM observer_notes WHERE id = ?')
+      .get(noteId) as ObserverNote | undefined;
+    if (!existing) {
+      throw new Error('الملاحظة غير موجودة');
+    }
+
+    if (actor.role !== 'director') {
+      if (existing.authorId !== actor.userId) {
+        throw new Error('لا يمكنك تعديل ملاحظة مراقب آخر');
+      }
+      const elapsed = now.getTime() - new Date(existing.createdAt).getTime();
+      if (elapsed > OBSERVER_NOTE_INTERVAL_MS) {
+        throw new Error('انتهت مهلة الساعتين لتعديل هذه الملاحظة');
+      }
+    }
+
+    const updatedAt = now.toISOString();
+    this.db
+      .prepare('UPDATE observer_notes SET content = ?, updatedAt = ? WHERE id = ?')
+      .run(clean, updatedAt, noteId);
+
+    return this.db
+      .prepare(
+        `SELECT n.*,
+                st.fullName as studentName,
+                CASE
+                  WHEN grp.id IS NOT NULL THEN (subj.name || ' - ' || grp.name)
+                  ELSE NULL
+                END as groupName
+         FROM observer_notes n
+         LEFT JOIN students st ON st.id = n.studentId
+         LEFT JOIN groups grp ON grp.id = n.groupId
+         LEFT JOIN subjects subj ON subj.id = grp.subjectId
+         WHERE n.id = ?`
+      )
+      .get(noteId) as ObserverNote;
+  }
+
+  deleteObserverNote(noteId: number, actor: { userId: number; role: UserRole }): void {
+    const existing = this.db
+      .prepare('SELECT authorId FROM observer_notes WHERE id = ?')
+      .get(noteId) as { authorId: number } | undefined;
+    if (!existing) {
+      throw new Error('الملاحظة غير موجودة');
+    }
+    if (actor.role !== 'director' && existing.authorId !== actor.userId) {
+      throw new Error('لا يمكنك حذف ملاحظة مراقب آخر');
+    }
+    this.db.prepare('DELETE FROM observer_notes WHERE id = ?').run(noteId);
+  }
+
   // ================= BACKUP EXPORT & ATOMIC IMPORT =================
 
   exportBackupJson() {
@@ -1568,6 +2085,7 @@ export class SchoolStore {
       attendances: this.db.prepare('SELECT * FROM attendances').all(),
       payments: this.db.prepare('SELECT * FROM payments').all(),
       message_queue: this.db.prepare('SELECT * FROM message_queue').all(),
+      observer_notes: this.db.prepare('SELECT * FROM observer_notes').all(),
     };
     return {
       schemaVersion: 1,
@@ -1652,6 +2170,7 @@ export class SchoolStore {
       this.db.pragma('foreign_keys = OFF');
       const deleteOrder = [
         'processed_mutations',
+        'observer_notes',
         'message_queue',
         'payments',
         'attendances',
@@ -1685,7 +2204,7 @@ export class SchoolStore {
       insertRows('app_meta', ['key', 'value'], data.tables!.app_meta as Record<string, unknown>[]);
       insertRows(
         'users',
-        ['id', 'name', 'role', 'pinHash', 'pinSalt', 'createdAt'],
+        ['id', 'name', 'role', 'pinHash', 'pinSalt', 'badgeCode', 'createdAt'],
         data.tables!.users as Record<string, unknown>[]
       );
       if (Array.isArray(data.tables!.paired_devices)) {
@@ -1772,6 +2291,25 @@ export class SchoolStore {
         ['id', 'attendanceId', 'studentId', 'studentName', 'parentPhone', 'body', 'status', 'createdAt'],
         data.tables!.message_queue as Record<string, unknown>[]
       );
+      if (Array.isArray(data.tables!.observer_notes)) {
+        insertRows(
+          'observer_notes',
+          [
+            'id',
+            'authorId',
+            'authorName',
+            'authorRole',
+            'category',
+            'studentId',
+            'groupId',
+            'periodLabel',
+            'content',
+            'createdAt',
+            'updatedAt',
+          ],
+          data.tables!.observer_notes as Record<string, unknown>[]
+        );
+      }
 
       this.db.pragma('foreign_keys = ON');
     });

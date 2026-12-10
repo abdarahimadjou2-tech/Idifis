@@ -242,4 +242,182 @@ test('Observer badge barcode authenticates observer and invalidates old code upo
   assert.equal(store.authenticateByBadgeCode(rotated)?.id, obs.id);
 });
 
+test('Undo attendance restores session and cancels pending message; prevents undo after teacher payout', () => {
+  const { store, t, pkg } = makeStore();
+  const [card] = store.generateNewBarcodes(1);
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'يوسف منصوري',
+    parentPhone: '0661234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: card,
+  });
+
+  const scan1 = store.scanAttendance({ subscriptionId: reg.subscriptionId });
+  assert.equal(scan1.status, 'success');
+  if (scan1.status === 'success') {
+    assert.equal(scan1.subscription.remainingSessions, 3);
+    assert.equal(store.listMessages('pending').length, 1);
+
+    const undone = store.undoAttendance(scan1.attendance.id);
+    assert.equal(undone.subscription?.remainingSessions, 4);
+    assert.equal(store.listMessages().length, 0);
+    assert.equal(store.getStudentProfile(reg.studentId)?.attendances.length, 0);
+  }
+
+  // Record another attendance and settle teacher payout -> undo must be rejected
+  const scan2 = store.scanAttendance({ subscriptionId: reg.subscriptionId });
+  assert.equal(scan2.status, 'success');
+  store.payTeacher(t.id);
+  if (scan2.status === 'success') {
+    assert.throws(() => {
+      store.undoAttendance(scan2.attendance.id);
+    }, /لا يمكن التراجع عن حضور تمت تسويته/);
+  }
+});
+
+test('Edit attendance subscription moves session between subjects and edit subscription updates sessions and group', () => {
+  const { store, s, s2, pkg, pkg2 } = makeStore();
+  const g1 = store.createGroup(s.id, 'فوج أ', 1, '14:00');
+  const [card] = store.generateNewBarcodes(1);
+
+  const r1 = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'إيمان بن عمر',
+    parentPhone: '0551234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: card,
+  });
+  const r2 = store.registerEnrollment({
+    mode: 'existing',
+    studentId: r1.studentId,
+    packageId: pkg2.id,
+    paidAmount: 2400,
+    barcode: card,
+  });
+
+  const scan = store.scanAttendance({ subscriptionId: r1.subscriptionId });
+  assert.equal(scan.status, 'success');
+  if (scan.status === 'success') {
+    const moved = store.updateAttendanceSubscription(scan.attendance.id, r2.subscriptionId);
+    assert.equal(moved.subjectId, s2.id);
+
+    const prof = store.getStudentProfile(r1.studentId)!;
+    const sub1 = prof.subscriptions.find((x) => x.id === r1.subscriptionId)!;
+    const sub2 = prof.subscriptions.find((x) => x.id === r2.subscriptionId)!;
+    assert.equal(sub1.remainingSessions, 4);
+    assert.equal(sub2.remainingSessions, 3);
+    assert.match(store.listMessages()[0].body, /فيزياء/);
+
+    const updatedSub1 = store.updateSubscriptionDetails(r1.subscriptionId, {
+      remainingSessions: 2,
+      totalSessions: 6,
+      groupId: g1.id,
+    });
+    assert.equal(updatedSub1.remainingSessions, 2);
+    assert.equal(updatedSub1.totalSessions, 6);
+    assert.equal(updatedSub1.groupId, g1.id);
+  }
+});
+
+test('Observer notes allow one new note per 2 hours for observers, edits within 2 hours, and unrestricted for director', () => {
+  const { store, pkg } = makeStore();
+  const [card] = store.generateNewBarcodes(1);
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'آدم زروقي',
+    parentPhone: '0771234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: card,
+  });
+
+  const obs = store.createObserver('سفيان المراقب', '1111');
+  const t0 = new Date('2026-12-10T10:00:00.000Z');
+  const t1 = new Date('2026-12-10T11:00:00.000Z');
+  const t2 = new Date('2026-12-10T12:05:00.000Z');
+
+  const n1 = store.createObserverNote(
+    { userId: obs.id, name: obs.name, role: 'observer' },
+    { category: 'student', studentId: reg.studentId, content: 'وصل متأخرا 10 دقائق' },
+    t0
+  );
+  assert.equal(n1.studentName, 'آدم زروقي');
+
+  // Blocked within 2 hours
+  assert.throws(() => {
+    store.createObserverNote(
+      { userId: obs.id, name: obs.name, role: 'observer' },
+      { category: 'general', content: 'ملاحظة ثانية' },
+      t1
+    );
+  }, /كل ساعتين فقط/);
+
+  // Can edit existing note within 2 hours
+  const edited = store.updateObserverNote(
+    n1.id,
+    { userId: obs.id, role: 'observer' },
+    'وصل متأخرا 10 دقائق وتم تنبيهه',
+    t1
+  );
+  assert.match(edited.content, /تم تنبيهه/);
+
+  // Allowed again after 2 hours
+  const n2 = store.createObserverNote(
+    { userId: obs.id, name: obs.name, role: 'observer' },
+    { category: 'general', content: 'الفترة المسائية هادئة' },
+    t2
+  );
+  assert.equal(store.listObserverNotes().length, 2);
+
+  // Director can add anytime and delete
+  const dir = store.listUsersPublic().find((u) => u.role === 'director')!;
+  const dn = store.createObserverNote(
+    { userId: dir.id, name: dir.name, role: 'director' },
+    { category: 'general', content: 'ملاحظة المدير' },
+    t2
+  );
+  assert.equal(store.listObserverNotes().length, 3);
+  store.deleteObserverNote(dn.id, { userId: dir.id, role: 'director' });
+  store.deleteObserverNote(n2.id, { userId: obs.id, role: 'observer' });
+  assert.equal(store.listObserverNotes().length, 1);
+});
+
+test('Daily attendance stats returns counts, unique students, subject breakdown, and 7-day history', () => {
+  const { store, pkg, pkg2 } = makeStore();
+  const [c1] = store.generateNewBarcodes(1);
+  const r1 = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'نسيم بن يحيى',
+    parentPhone: '0661234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: c1,
+  });
+  const r2 = store.registerEnrollment({
+    mode: 'existing',
+    studentId: r1.studentId,
+    packageId: pkg2.id,
+    paidAmount: 2400,
+    barcode: c1,
+  });
+
+  store.scanAttendance({ subscriptionId: r1.subscriptionId });
+  store.scanAttendance({ subscriptionId: r2.subscriptionId });
+
+  const today = new Date().toISOString().slice(0, 10);
+  const stats = store.getDailyAttendanceStats(today);
+  assert.equal(stats.totalAttendances, 2);
+  assert.equal(stats.uniqueStudentsCount, 1);
+  assert.equal(stats.subjectsCount, 2);
+  assert.equal(stats.bySubject.length, 2);
+  assert.equal(stats.last7Days.length, 7);
+});
+
 

@@ -10,9 +10,11 @@ import {
   calculateSessionValue,
   calculateTeacherShare,
   canRenewSubscription,
+  checkObserverNoteCooldown,
   clampAutoSendIntervalSec,
   filterUnpaidAttendancesForMonth,
   formatAlgerianWhatsAppPhone,
+  formatTwoHourPeriodLabel,
   formatWhatsAppJid,
   generateEan13,
   isValidAlgerianPhone,
@@ -239,5 +241,21 @@ test('Observer pairing & quick-login barcode/QR payload parsing and URL safety',
     ),
     'http://192.168.1.50:3000'
   );
+});
+
+test('Observer 2-hour period formatting and cooldown enforcement', () => {
+  assert.equal(formatTwoHourPeriodLabel(new Date('2026-12-10T11:15:00')), '10:00 - 12:00');
+  assert.equal(formatTwoHourPeriodLabel(new Date('2026-12-10T22:45:00')), '22:00 - 00:00');
+
+  const t0 = new Date('2026-12-10T10:00:00.000Z');
+  const t1 = new Date('2026-12-10T11:30:00.000Z');
+  const t2 = new Date('2026-12-10T12:00:00.000Z');
+
+  assert.equal(checkObserverNoteCooldown(null, 'observer', t0).canCreate, true);
+  const blocked = checkObserverNoteCooldown(t0.toISOString(), 'observer', t1);
+  assert.equal(blocked.canCreate, false);
+  assert.equal(blocked.remainingMs, 30 * 60 * 1000);
+  assert.equal(checkObserverNoteCooldown(t0.toISOString(), 'observer', t2).canCreate, true);
+  assert.equal(checkObserverNoteCooldown(t0.toISOString(), 'director', t1).canCreate, true);
 });
 

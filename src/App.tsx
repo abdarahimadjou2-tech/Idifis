@@ -16,11 +16,13 @@ import { AdminFinancePage } from './pages/AdminFinancePage';
 import { CreditsPage } from './pages/CreditsPage';
 import { DailyRevenuePage } from './pages/DailyRevenuePage';
 import { DashboardPage } from './pages/DashboardPage';
+import { NotesPage } from './pages/NotesPage';
 import { PrintCardsPage } from './pages/PrintCardsPage';
 import { RegisterStudentPage } from './pages/RegisterStudentPage';
 import { ScannerPage } from './pages/ScannerPage';
 import { StudentProfilePage, StudentsPage } from './pages/StudentsPage';
 import { TeacherProfilePage, TeachersPage } from './pages/TeachersPage';
+import { TodayAttendancePage } from './pages/TodayAttendancePage';
 import { UserPublic } from './shared/types';
 
 interface AuthStatusResponse {
@@ -32,6 +34,7 @@ export default function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
   const [currentUser, setCurrentUser] = useState<UserPublic | null>(null);
   const [activePage, setActivePage] = useState<PageKey>('dashboard');
+  const [pageHistory, setPageHistory] = useState<PageKey[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [selectedTeacherId, setSelectedTeacherId] = useState<number | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -41,6 +44,23 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const wsRef = useRef<WebSocket | null>(null);
+
+  const navigateTo = useCallback(
+    (nextPage: PageKey) => {
+      if (activePage !== nextPage) {
+        setPageHistory((hist) => [...hist.slice(-15), activePage]);
+        setActivePage(nextPage);
+      }
+    },
+    [activePage]
+  );
+
+  const goBack = useCallback(() => {
+    if (pageHistory.length === 0) return;
+    const prev = pageHistory[pageHistory.length - 1];
+    setPageHistory((hist) => hist.slice(0, -1));
+    setActivePage(prev);
+  }, [pageHistory]);
 
   const notify = useCallback((type: 'success' | 'error', message: string) => {
     const id = crypto.randomUUID();
@@ -194,6 +214,7 @@ export default function App() {
     setAuthToken(null);
     setCurrentUser(null);
     setActivePage('dashboard');
+    setPageHistory([]);
     await loadAuthStatus();
   };
 
@@ -214,6 +235,7 @@ export default function App() {
           onAuthenticated={(user) => {
             setCurrentUser(user);
             setActivePage('dashboard');
+            setPageHistory([]);
             loadAuthStatus();
           }}
           onRefreshStatus={loadAuthStatus}
@@ -233,7 +255,9 @@ export default function App() {
       <AppLayout
         user={currentUser}
         activePage={activePage}
-        onNavigate={(page) => setActivePage(page)}
+        onNavigate={navigateTo}
+        canGoBack={pageHistory.length > 0}
+        onGoBack={goBack}
         onLogout={handleLogout}
         pendingMessagesCount={pendingMessagesCount}
         offlineQueueCount={offlineQueueCount}
@@ -250,7 +274,7 @@ export default function App() {
           <DashboardPage
             user={currentUser}
             refreshTick={refreshTick}
-            onNavigate={(p) => setActivePage(p)}
+            onNavigate={navigateTo}
             notify={notify}
           />
         ) : activePage === 'register' ? (
@@ -260,14 +284,15 @@ export default function App() {
             refreshTick={refreshTick}
             onOpenProfile={(id) => {
               setSelectedStudentId(id);
-              setActivePage('student_profile');
+              navigateTo('student_profile');
             }}
           />
         ) : activePage === 'student_profile' && selectedStudentId ? (
           <StudentProfilePage
             studentId={selectedStudentId}
             refreshTick={refreshTick}
-            onBack={() => setActivePage('students')}
+            onBack={() => (pageHistory.length > 0 ? goBack() : navigateTo('students'))}
+            notify={notify}
           />
         ) : activePage === 'scanner' ? (
           <ScannerPage
@@ -276,10 +301,22 @@ export default function App() {
             onOfflineQueueChange={() => setOfflineQueueCount(getOfflineQueue().length)}
             onOpenStudentProfile={(id) => {
               setSelectedStudentId(id);
-              setActivePage('student_profile');
+              navigateTo('student_profile');
             }}
             notify={notify}
           />
+        ) : activePage === 'today_attendance' ? (
+          <TodayAttendancePage
+            refreshTick={refreshTick}
+            onOpenStudentProfile={(id) => {
+              setSelectedStudentId(id);
+              navigateTo('student_profile');
+            }}
+            onBack={pageHistory.length > 0 ? goBack : undefined}
+            notify={notify}
+          />
+        ) : activePage === 'notes' ? (
+          <NotesPage user={currentUser} refreshTick={refreshTick} notify={notify} />
         ) : activePage === 'credits' ? (
           <CreditsPage refreshTick={refreshTick} notify={notify} />
         ) : activePage === 'teachers' ? (
@@ -287,7 +324,7 @@ export default function App() {
             refreshTick={refreshTick}
             onOpenTeacher={(id) => {
               setSelectedTeacherId(id);
-              setActivePage('teacher_profile');
+              navigateTo('teacher_profile');
             }}
           />
         ) : activePage === 'teacher_profile' && selectedTeacherId ? (
@@ -295,7 +332,7 @@ export default function App() {
             teacherId={selectedTeacherId}
             user={currentUser}
             refreshTick={refreshTick}
-            onBack={() => setActivePage('teachers')}
+            onBack={() => (pageHistory.length > 0 ? goBack() : navigateTo('teachers'))}
             notify={notify}
           />
         ) : activePage === 'daily_revenue' ? (

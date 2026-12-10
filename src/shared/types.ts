@@ -173,6 +173,32 @@ export type ScanOutcome =
       status: 'unknown_card';
     };
 
+export type ObserverNoteCategory = 'general' | 'student' | 'group';
+
+export interface ObserverNote {
+  id: number;
+  authorId: number;
+  authorName: string;
+  authorRole: UserRole;
+  category: ObserverNoteCategory;
+  studentId: number | null;
+  studentName?: string | null;
+  groupId: number | null;
+  groupName?: string | null;
+  periodLabel: string;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ObserverNoteQuotaStatus {
+  canCreateNow: boolean;
+  cooldownMinutesRemaining: number;
+  nextAvailableAt: string | null;
+  currentPeriodLabel: string;
+  latestOwnNote: ObserverNote | null;
+}
+
 export const ARABIC_DAYS = [
   'الأحد',
   'الإثنين',

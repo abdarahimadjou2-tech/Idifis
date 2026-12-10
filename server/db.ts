@@ -171,6 +171,23 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       createdAt TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS observer_notes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      authorId INTEGER NOT NULL,
+      authorName TEXT NOT NULL,
+      authorRole TEXT NOT NULL CHECK (authorRole IN ('director', 'observer')),
+      category TEXT NOT NULL CHECK (category IN ('general', 'student', 'group')),
+      studentId INTEGER,
+      groupId INTEGER,
+      periodLabel TEXT NOT NULL,
+      content TEXT NOT NULL,
+      createdAt TEXT NOT NULL,
+      updatedAt TEXT NOT NULL,
+      FOREIGN KEY (authorId) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (studentId) REFERENCES students(id) ON DELETE SET NULL,
+      FOREIGN KEY (groupId) REFERENCES groups(id) ON DELETE SET NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_subs_barcode ON subscriptions(barcode);
     CREATE INDEX IF NOT EXISTS idx_subs_student ON subscriptions(studentId);
     CREATE INDEX IF NOT EXISTS idx_att_student ON attendances(studentId);
@@ -178,6 +195,8 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_att_date ON attendances(attendedAt);
     CREATE INDEX IF NOT EXISTS idx_pay_date ON payments(paidAt);
     CREATE INDEX IF NOT EXISTS idx_msg_status ON message_queue(status);
+    CREATE INDEX IF NOT EXISTS idx_notes_author ON observer_notes(authorId, createdAt);
+    CREATE INDEX IF NOT EXISTS idx_notes_date ON observer_notes(createdAt);
   `);
 
   // Safe migration if an existing DB was created before 'sent'/'failed' statuses
