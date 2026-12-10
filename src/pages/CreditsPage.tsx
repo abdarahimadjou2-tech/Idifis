@@ -139,7 +139,9 @@ export function CreditsPage({
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-900">الكريدي</h1>
-        <p className="text-sm text-slate-500 mt-0.5">التلاميذ الذين لديهم مبالغ غير مدفوعة</p>
+        <p className="text-sm text-slate-500 mt-0.5">
+          التلاميذ الذين لديهم مبالغ غير مدفوعة · الكريدي يخص المدرسة فقط ومستحقات الأساتذة خالصة في كل الأحوال
+        </p>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

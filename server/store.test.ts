@@ -610,7 +610,68 @@ test('Cancelling a subscription after 1 studied session records negative refund 
   assert.equal(postCancelScan.status, 'not_enrolled');
 });
 
+test('Teacher share and payout are 100% independent of student credit (teacher is paid in all cases)', () => {
+  const { store, t, pkg } = makeStore(); // 4 sessions = 2000 => 500/session, teacher 60% => 300/session
+  const [card1, card2] = store.generateNewBarcodes(2);
 
+  // Student 1 registers with 0 DZD paid (100% credit = 2000 DZD)
+  const reg1 = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'أمين بن سالم',
+    parentPhone: '0661112233',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 0,
+    barcode: card1,
+  });
 
+  // Student attends 2 sessions despite having 2000 DZD unpaid credit
+  const scan1 = store.scanAttendance({ subscriptionId: reg1.subscriptionId });
+  const scan2 = store.scanAttendance({ subscriptionId: reg1.subscriptionId });
+  assert.equal(scan1.status, 'success');
+  assert.equal(scan2.status, 'success');
 
+  // Cash collected is 0, credit is 2000, yet teacher gets full 600 DZD (2 * 300)
+  const adminOv = store.getAdminFinanceOverview();
+  assert.equal(adminOv.finance.cashCollected, 0);
+  assert.equal(adminOv.finance.teacherShares, 600);
+  assert.equal(adminOv.finance.unpaidTeacherShares, 600);
+  assert.equal(adminOv.unpaidTeachers.length, 1);
+  assert.equal(adminOv.unpaidTeachers[0].unpaidAmount, 600);
 
+  const teacherProf = store.getTeacherProfile(t.id, true)!;
+  assert.equal(teacherProf.stats.unpaidAmount, 600);
+
+  // Director pays teacher full 600 DZD even with 0 cash collected from student
+  const payout = store.payTeacher(t.id);
+  assert.equal(payout.amount, 600);
+  assert.equal(payout.sessionsCount, 2);
+
+  // Later settling the student's credit updates school cash without altering or double-paying teacher
+  store.settleCredit(reg1.subscriptionId, 2000);
+  const teacherProfAfterSettle = store.getTeacherProfile(t.id, true)!;
+  assert.equal(teacherProfAfterSettle.stats.paidAmount, 600);
+  assert.equal(teacherProfAfterSettle.stats.unpaidAmount, 0);
+
+  // Student 2 registers with 0 DZD paid, attends 1 session, then cancels -> teacher still earns 300 DZD
+  const reg2 = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'سارة قاسمي',
+    parentPhone: '0551234567',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 0,
+    barcode: card2,
+  });
+  const scanS2 = store.scanAttendance({ subscriptionId: reg2.subscriptionId });
+  assert.equal(scanS2.status, 'success');
+  const cancelS2 = store.cancelSubscriptionWithRefund(reg2.subscriptionId);
+  assert.equal(cancelS2.refundAmount, 0);
+
+  const teacherProf2 = store.getTeacherProfile(t.id, true)!;
+  assert.equal(teacherProf2.stats.unpaidAmount, 300);
+
+  // Cancelled subscription does not leak into totalCredit or future attendance credit alerts
+  const credits = store.listCredits();
+  assert.equal(credits.totalAmount, 0);
+});

@@ -1037,9 +1037,9 @@ export class SchoolStore {
         );
       const attendanceId = Number(attInfo.lastInsertRowid);
 
-      // Total credit across student's subscriptions
+      // Total credit across student's active/non-cancelled subscriptions
       const studentSubs = this.db
-        .prepare('SELECT price, paidAmount FROM subscriptions WHERE studentId = ?')
+        .prepare("SELECT price, paidAmount FROM subscriptions WHERE studentId = ? AND status != 'cancelled'")
         .all(student.id) as Array<{ price: number; paidAmount: number }>;
       const totalStudentCredit = studentSubs.reduce(
         (acc, s) => acc + calculateCredit(s.price, s.paidAmount),
@@ -1512,7 +1512,7 @@ export class SchoolStore {
         .prepare('SELECT fullName FROM students WHERE id = ?')
         .get(att.studentId) as { fullName: string };
       const studentSubs = this.db
-        .prepare('SELECT price, paidAmount FROM subscriptions WHERE studentId = ?')
+        .prepare("SELECT price, paidAmount FROM subscriptions WHERE studentId = ? AND status != 'cancelled'")
         .all(att.studentId) as Array<{ price: number; paidAmount: number }>;
       const totalStudentCredit = studentSubs.reduce(
         (acc, s) => acc + calculateCredit(s.price, s.paidAmount),

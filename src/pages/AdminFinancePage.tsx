@@ -498,9 +498,14 @@ export function AdminFinancePage({
 
       {/* Unpaid Teacher Dues */}
       <section className="bg-white rounded-2xl border border-blue-100 p-5">
-        <h2 className="font-display text-lg font-bold text-slate-900 mb-3">
-          مستحقات الأساتذة غير المدفوعة
-        </h2>
+        <div className="mb-3">
+          <h2 className="font-display text-lg font-bold text-slate-900">
+            مستحقات الأساتذة غير المدفوعة
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            تُحتسب مستحقات الأساتذة كاملة عن كل حصة منجزة في جميع الأحوال ولا تتأثر بديون (كريدي) التلاميذ
+          </p>
+        </div>
         {!overview || overview.unpaidTeachers.length === 0 ? (
           <div className="text-sm text-slate-500 py-4 text-center">لا توجد مستحقات غير مدفوعة</div>
         ) : (

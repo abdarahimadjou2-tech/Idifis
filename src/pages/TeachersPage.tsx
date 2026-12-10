@@ -46,7 +46,9 @@ export function TeachersPage({
     <div className="space-y-6">
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-900">الأساتذة</h1>
-        <p className="text-sm text-slate-500 mt-0.5">اضغط على الأستاذ لفتح ملفه وتلاميذه</p>
+        <p className="text-sm text-slate-500 mt-0.5">
+          اضغط على الأستاذ لفتح ملفه وتلاميذه · مستحقات الأستاذ تُحتسب وتُدفع كاملة في كل الأحوال دون تأثر بالكريدي
+        </p>
       </div>
 
       <section className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
@@ -277,6 +279,9 @@ export function TeacherProfilePage({
               <div className="text-xs font-semibold text-slate-500">غير المدفوع</div>
               <div className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
                 {profile.stats.unpaidAmount} دج
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                كامل الحصص المنجزة (لا يتأثر بالكريدي)
               </div>
             </div>
             {user.role === 'director' && profile.stats.unpaidAmount > 0 && (
