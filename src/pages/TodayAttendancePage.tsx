@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatArabicDateTime } from '../shared/rules';
-import { Level, Subscription, TwoHourPaymentsSummary } from '../shared/types';
+import { Level, Subscription, TwoHourPaymentsSummary, UserPublic } from '../shared/types';
 
 interface DailyAttendanceRow {
   id: number;
@@ -41,7 +41,7 @@ interface DailyAttendanceResponse {
   subjectsCount: number;
   notesCount: number;
   totalSessionsValue: number;
-  totalSchoolShare: number;
+  totalSchoolShare: number | null;
   bySubject: Array<{
     subjectId: number;
     subjectName: string;
@@ -54,6 +54,7 @@ interface DailyAttendanceResponse {
 }
 
 interface TodayAttendancePageProps {
+  user: UserPublic;
   refreshTick: number;
   onOpenStudentProfile: (studentId: number) => void;
   onBack?: () => void;
@@ -61,11 +62,13 @@ interface TodayAttendancePageProps {
 }
 
 export function TodayAttendancePage({
+  user,
   refreshTick,
   onOpenStudentProfile,
   onBack,
   notify,
 }: TodayAttendancePageProps) {
+  const isDirector = user.role === 'director';
   const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [selectedSlotStartIso, setSelectedSlotStartIso] = useState<string | null>(null);
   const [data, setData] = useState<DailyAttendanceResponse | null>(null);
@@ -215,7 +218,11 @@ export function TodayAttendancePage({
       </div>
 
       {/* Daily Stats & Profits KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 ${
+          isDirector ? 'lg:grid-cols-5' : 'lg:grid-cols-4'
+        } gap-4`}
+      >
         <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
           <div className="text-xs font-semibold text-slate-500">عمليات الحضور</div>
           <div className="text-2xl font-bold text-blue-700 mt-1.5 tabular-nums">
@@ -239,12 +246,16 @@ export function TodayAttendancePage({
             {data ? `${data.totalSessionsValue.toLocaleString('fr-DZ')} دج` : '—'}
           </div>
         </div>
-        <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-          <div className="text-xs font-semibold text-slate-500">أرباح المدرسة اليوم</div>
-          <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
-            {data ? `${data.totalSchoolShare.toLocaleString('fr-DZ')} دج` : '—'}
+        {isDirector && (
+          <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
+            <div className="text-xs font-semibold text-slate-500">أرباح المدرسة اليوم</div>
+            <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
+              {data && data.totalSchoolShare !== null
+                ? `${data.totalSchoolShare.toLocaleString('fr-DZ')} دج`
+                : '—'}
+            </div>
           </div>
-        </div>
+        )}
         <div className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
           <div className="text-xs font-semibold text-slate-500">ملاحظات اليوم</div>
           <div className="text-2xl font-bold text-amber-600 mt-1.5 tabular-nums">

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Banknote, Clock } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatArabicDateTime } from '../shared/rules';
-import { PaymentRecord, TwoHourPaymentsSummary } from '../shared/types';
+import { PaymentRecord, TwoHourPaymentsSummary, UserPublic } from '../shared/types';
 
 interface DailyRevenueResponse {
   date: string;
@@ -13,8 +13,8 @@ interface DailyRevenueResponse {
   sessionsCount: number;
   dropInSessionsCount: number;
   sessionsValue: number;
-  teacherShares: number;
-  schoolShare: number;
+  teacherShares: number | null;
+  schoolShare: number | null;
   payments: PaymentRecord[];
   last7Days: Array<{ date: string; cashReceived: number; sessionsCount: number }>;
   twoHourSummary: TwoHourPaymentsSummary;
@@ -29,12 +29,15 @@ function getPaymentTypeLabel(p: PaymentRecord): string {
 }
 
 export function DailyRevenuePage({
+  user,
   refreshTick,
   notify,
 }: {
+  user: UserPublic;
   refreshTick: number;
   notify: (type: 'success' | 'error', msg: string) => void;
 }) {
+  const isDirector = user.role === 'director';
   const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [selectedSlotStartIso, setSelectedSlotStartIso] = useState<string | null>(null);
   const [data, setData] = useState<DailyRevenueResponse | null>(null);
@@ -87,7 +90,11 @@ export function DailyRevenuePage({
       </div>
 
       {/* KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 ${
+          isDirector ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+        } gap-4`}
+      >
         <div className="bg-white rounded-2xl border border-blue-100 p-5">
           <div className="text-xs font-semibold text-slate-500">صافي المبالغ المقبوضة</div>
           <div
@@ -109,17 +116,21 @@ export function DailyRevenuePage({
           )}
         </div>
 
-        <div className="bg-white rounded-2xl border border-blue-100 p-5">
-          <div className="text-xs font-semibold text-slate-500">أرباح المدرسة من الحصص</div>
-          <div className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
-            {data ? `${data.schoolShare.toLocaleString('fr-DZ')} دج` : '—'}
-          </div>
-          {data && (
-            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
-              حصة الأساتذة: {data.teacherShares.toLocaleString('fr-DZ')} دج
+        {isDirector && (
+          <div className="bg-white rounded-2xl border border-blue-100 p-5">
+            <div className="text-xs font-semibold text-slate-500">أرباح المدرسة من الحصص</div>
+            <div className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
+              {data && data.schoolShare !== null
+                ? `${data.schoolShare.toLocaleString('fr-DZ')} دج`
+                : '—'}
             </div>
-          )}
-        </div>
+            {data && data.teacherShares !== null && (
+              <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                حصة الأساتذة: {data.teacherShares.toLocaleString('fr-DZ')} دج
+              </div>
+            )}
+          </div>
+        )}
 
         <div className="bg-white rounded-2xl border border-blue-100 p-5">
           <div className="text-xs font-semibold text-slate-500">الحصص المنجزة وقيمتها</div>

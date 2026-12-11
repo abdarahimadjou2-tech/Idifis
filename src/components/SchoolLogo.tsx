@@ -9,7 +9,7 @@ export function SchoolLogo({ size = 'md' }: SchoolLogoProps) {
   const [imgFailed, setImgFailed] = useState(false);
 
   const dims =
-    size === 'lg' ? 'w-20 h-20' : size === 'sm' ? 'w-9 h-9' : 'w-11 h-11';
+    size === 'lg' ? 'w-24 h-24' : size === 'sm' ? 'w-9 h-9' : 'w-11 h-11';
 
   if (imgFailed) {
     return (
@@ -39,7 +39,7 @@ export function SchoolLogo({ size = 'md' }: SchoolLogoProps) {
       alt="شعار EDIFICE ELITE"
       referrerPolicy="no-referrer"
       onError={() => setImgFailed(true)}
-      className={`${dims} rounded-xl object-contain bg-white border border-blue-100 p-0.5 shrink-0`}
+      className={`${dims} rounded-xl object-contain bg-[#2d363d] p-0.5 border border-sky-400/30 shadow-sm shrink-0`}
     />
   );
 }

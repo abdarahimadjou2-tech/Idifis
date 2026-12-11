@@ -50,7 +50,19 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
   app.use(express.json({ limit: '25mb' }));
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  server.on('upgrade', (req, socket, head) => {
+    try {
+      const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      if (reqUrl.pathname === '/ws') {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req);
+        });
+      }
+    } catch {
+      socket.destroy();
+    }
+  });
 
   // Track live WebSocket clients and associated paired device IDs
   const liveClients = new Set<{ ws: WebSocket; deviceId?: string }>();
@@ -249,14 +261,32 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.get('/api/catalog', requireAuth, (_req, res) => {
+  app.get('/api/catalog', requireAuth, (req: AuthedRequest, res) => {
     try {
+      const isDirector = req.user!.role === 'director';
+      const teachers = store.listTeachers();
+      const subjects = store.listSubjects();
       res.json({
-        teachers: store.listTeachers(),
-        subjects: store.listSubjects(),
+        teachers: isDirector
+          ? teachers
+          : teachers.map(({ percentage: _p, ...t }) => t),
+        subjects: isDirector
+          ? subjects
+          : subjects.map(({ teacherPercentage: _tp, ...s }) => s),
         packages: store.listPackages(),
         groups: store.listGroups(),
+        dropInSessionPrice: store.getDropInSessionPrice(),
       });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.put('/api/settings/dropin-price', requireAuth, requireDirector, (req, res) => {
+    try {
+      const price = store.setDropInSessionPrice(Number(req.body?.price));
+      broadcastDataChanged('catalog');
+      res.json({ dropInSessionPrice: price });
     } catch (err) {
       handleErr(res, err);
     }
@@ -270,9 +300,10 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.get('/api/students/:id', requireAuth, (req, res) => {
+  app.get('/api/students/:id', requireAuth, (req: AuthedRequest, res) => {
     try {
-      const profile = store.getStudentProfile(Number(req.params.id));
+      const isDirector = req.user!.role === 'director';
+      const profile = store.getStudentProfile(Number(req.params.id), isDirector);
       if (!profile) {
         res.status(404).json({ error: 'التلميذ غير موجود' });
         return;
@@ -302,12 +333,25 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.post('/api/scan', requireAuth, (req, res) => {
+  app.post('/api/scan', requireAuth, (req: AuthedRequest, res) => {
     try {
+      const isDirector = req.user!.role === 'director';
       const outcome = store.scanAttendance(req.body);
       if (outcome.status === 'success') {
         broadcastDataChanged('attendance');
         waSender.notifyNewQueuedMessages();
+      }
+      if (!isDirector) {
+        if (outcome.status === 'success') {
+          const { teacherPercentage: _tp, ...attRest } = outcome.attendance;
+          res.json({ ...outcome, attendance: attRest });
+          return;
+        }
+        if (outcome.status === 'package_session_prompt') {
+          const { teacherPercentage: _tp, ...subjRest } = outcome.subject;
+          res.json({ ...outcome, subject: subjRest });
+          return;
+        }
       }
       res.json(outcome);
     } catch (err) {
@@ -315,8 +359,9 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.post('/api/scan/package-session', requireAuth, (req, res) => {
+  app.post('/api/scan/package-session', requireAuth, (req: AuthedRequest, res) => {
     try {
+      const isDirector = req.user!.role === 'director';
       const { packageId, studentName, studentId, amount, clientMutationId } = (req.body || {}) as {
         packageId: number;
         studentName: string;
@@ -332,6 +377,12 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
         clientMutationId,
       });
       broadcastDataChanged('attendance');
+      if (!isDirector) {
+        const { teacherPercentage: _tp1, ...subjRest } = outcome.subject;
+        const { teacherPercentage: _tp2, ...attRest } = outcome.attendance;
+        res.json({ ...outcome, subject: subjRest, attendance: attRest });
+        return;
+      }
       res.json(outcome);
     } catch (err) {
       handleErr(res, err);
@@ -377,14 +428,20 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.patch('/api/attendances/:id', requireAuth, (req, res) => {
+  app.patch('/api/attendances/:id', requireAuth, (req: AuthedRequest, res) => {
     try {
+      const isDirector = req.user!.role === 'director';
       const { subscriptionId } = req.body as { subscriptionId: number };
       const updated = store.updateAttendanceSubscription(
         Number(req.params.id),
         Number(subscriptionId)
       );
       broadcastDataChanged('attendance');
+      if (!isDirector) {
+        const { teacherPercentage: _tp, ...rest } = updated;
+        res.json(rest);
+        return;
+      }
       res.json(updated);
     } catch (err) {
       handleErr(res, err);
@@ -455,7 +512,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.get('/api/attendance/daily', requireAuth, (req, res) => {
+  app.get('/api/attendance/daily', requireAuth, (req: AuthedRequest, res) => {
     try {
       const dateParam =
         (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
@@ -463,7 +520,8 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
         res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
         return;
       }
-      res.json(store.getDailyAttendanceStats(dateParam));
+      const isDirector = req.user!.role === 'director';
+      res.json(store.getDailyAttendanceStats(dateParam, isDirector));
     } catch (err) {
       handleErr(res, err);
     }
@@ -499,9 +557,10 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.get('/api/teachers', requireAuth, (_req, res) => {
+  app.get('/api/teachers', requireAuth, (req: AuthedRequest, res) => {
     try {
-      res.json(store.getTeachersOverview());
+      const isDirector = req.user!.role === 'director';
+      res.json(store.getTeachersOverview(isDirector));
     } catch (err) {
       handleErr(res, err);
     }
@@ -509,8 +568,8 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
 
   app.get('/api/teachers/:id', requireAuth, (req: AuthedRequest, res) => {
     try {
-      const includePayouts = req.user!.role === 'director';
-      const profile = store.getTeacherProfile(Number(req.params.id), includePayouts);
+      const isDirector = req.user!.role === 'director';
+      const profile = store.getTeacherProfile(Number(req.params.id), isDirector);
       if (!profile) {
         res.status(404).json({ error: 'الأستاذ غير موجود' });
         return;
@@ -637,7 +696,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
-  app.get('/api/finance/daily', requireAuth, (req, res) => {
+  app.get('/api/finance/daily', requireAuth, (req: AuthedRequest, res) => {
     try {
       const dateParam =
         (req.query.date as string | undefined) || new Date().toISOString().slice(0, 10);
@@ -647,7 +706,8 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
         res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
         return;
       }
-      res.json(store.getDailyRevenue(dateParam, slotStartIso));
+      const isDirector = req.user!.role === 'director';
+      res.json(store.getDailyRevenue(dateParam, slotStartIso, isDirector));
     } catch (err) {
       handleErr(res, err);
     }
@@ -938,15 +998,25 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
   autoBackupTimer.unref();
 
   // Frontend serving (Vite middleware in dev, static dist in production)
+  let viteClose: (() => Promise<void>) | null = null;
   if (options.enableVite !== false && process.env.NODE_ENV !== 'production') {
     const dynamicImport = new Function('m', 'return import(m)') as (
       m: string
     ) => Promise<typeof import('vite')>;
     const { createServer: createViteServer } = await dynamicImport('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        ws: {
+          server,
+          path: '/vite-hmr',
+        },
+        hmr: false,
+        watch: null,
+      },
       appType: 'spa',
     });
+    viteClose = () => vite.close();
     app.use(vite.middlewares);
   } else {
     const distPath = options.distDir || path.resolve(process.cwd(), 'dist');
@@ -996,6 +1066,7 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       clearInterval(autoBackupTimer);
       await waSender.close();
       bonjourCleanup?.();
+      await viteClose?.();
       wss.close();
       await new Promise<void>((res) => server.close(() => res()));
       db.close();

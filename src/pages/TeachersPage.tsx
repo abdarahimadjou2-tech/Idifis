@@ -18,22 +18,27 @@ interface TeachersOverviewResponse {
   todayGroups: Array<
     GroupItem & { subjectName: string; subjectLevel: Level; teacherName: string; teacherId: number }
   >;
-  teachers: Array<
-    Teacher & {
-      subjects: Subject[];
-      unpaidSessions: number;
-      unpaidAmount: number;
-    }
-  >;
+  teachers: Array<{
+    id: number;
+    name: string;
+    createdAt: string;
+    percentage?: number;
+    subjects: Subject[];
+    unpaidSessions?: number;
+    unpaidAmount?: number;
+  }>;
 }
 
 export function TeachersPage({
+  user,
   refreshTick,
   onOpenTeacher,
 }: {
+  user: UserPublic;
   refreshTick: number;
   onOpenTeacher: (teacherId: number) => void;
 }) {
+  const isDirector = user.role === 'director';
   const [data, setData] = useState<TeachersOverviewResponse>({ todayGroups: [], teachers: [] });
 
   useEffect(() => {
@@ -47,7 +52,9 @@ export function TeachersPage({
       <div>
         <h1 className="font-display text-2xl font-bold text-slate-900">الأساتذة</h1>
         <p className="text-sm text-slate-500 mt-0.5">
-          اضغط على الأستاذ لفتح ملفه وتلاميذه · مستحقات الأستاذ تُحتسب وتُدفع كاملة في كل الأحوال دون تأثر بالكريدي
+          {isDirector
+            ? 'اضغط على الأستاذ لفتح ملفه وتلاميذه · مستحقات الأستاذ تُحتسب وتُدفع كاملة في كل الأحوال دون تأثر بالكريدي'
+            : 'اضغط على الأستاذ لفتح أقسامه وتلاميذه وإعلام الأولياء عند الغياب'}
         </p>
       </div>
 
@@ -93,14 +100,18 @@ export function TeachersPage({
                 <GraduationCap className="w-5 h-5 text-blue-700 shrink-0" />
                 <h3 className="font-bold text-base text-slate-900">{t.name}</h3>
               </div>
-              <span className="text-xs font-bold text-blue-700 tabular-nums">{t.percentage}%</span>
+              {isDirector && t.percentage !== undefined && (
+                <span className="text-xs font-bold text-blue-700 tabular-nums">{t.percentage}%</span>
+              )}
             </div>
             <div className="text-xs text-slate-500">
               {t.subjects.map((s) => `${s.name} (${s.level})`).join(' · ') || 'لا توجد مواد'}
             </div>
-            <div className="text-xs font-semibold text-slate-700 pt-1 tabular-nums">
-              حصص غير مدفوعة: {t.unpaidSessions} ({t.unpaidAmount} دج)
-            </div>
+            {isDirector && t.unpaidSessions !== undefined && t.unpaidAmount !== undefined && (
+              <div className="text-xs font-semibold text-slate-700 pt-1 tabular-nums">
+                حصص غير مدفوعة: {t.unpaidSessions} ({t.unpaidAmount} دج)
+              </div>
+            )}
           </button>
         ))}
       </div>
@@ -109,14 +120,19 @@ export function TeachersPage({
 }
 
 interface TeacherProfileData {
-  teacher: Teacher;
+  teacher: {
+    id: number;
+    name: string;
+    createdAt: string;
+    percentage?: number;
+  };
   subjects: Subject[];
   groups: Array<GroupItem & { subjectName: string; subjectLevel: Level }>;
   stats: {
     completedSessions: number;
     unpaidAmount: number;
     paidAmount: number;
-  };
+  } | null;
   monthlyIncome: Array<{
     month: string;
     sessionsCount: number;
@@ -261,81 +277,85 @@ export function TeacherProfilePage({
           </button>
           <h1 className="font-display text-2xl font-bold text-slate-900">{profile.teacher.name}</h1>
           <p className="text-sm text-slate-500 mt-0.5 tabular-nums">
-            النسبة: {profile.teacher.percentage}% · المواد:{' '}
-            {profile.subjects.map((s) => `${s.name} (${s.level})`).join('، ')}
+            {user.role === 'director' && profile.teacher.percentage !== undefined
+              ? `النسبة: ${profile.teacher.percentage}% · `
+              : ''}
+            المواد: {profile.subjects.map((s) => `${s.name} (${s.level})`).join('، ')}
           </p>
         </div>
 
-        {/* Stats */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div className="bg-white rounded-2xl border border-blue-100 p-5">
-            <div className="text-xs font-semibold text-slate-500">الحصص المنجزة</div>
-            <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
-              {profile.stats.completedSessions}
-            </div>
-          </div>
-          <div className="bg-white rounded-2xl border border-blue-100 p-5 flex items-center justify-between gap-3">
-            <div>
-              <div className="text-xs font-semibold text-slate-500">غير المدفوع</div>
-              <div className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
-                {profile.stats.unpaidAmount} دج
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">
-                كامل الحصص المنجزة (لا يتأثر بالكريدي)
+        {/* Director-only Teacher Earnings Stats */}
+        {user.role === 'director' && profile.stats && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="bg-white rounded-2xl border border-blue-100 p-5">
+              <div className="text-xs font-semibold text-slate-500">الحصص المنجزة</div>
+              <div className="text-2xl font-bold text-slate-900 mt-1 tabular-nums">
+                {profile.stats.completedSessions}
               </div>
             </div>
-            {user.role === 'director' && profile.stats.unpaidAmount > 0 && (
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => handlePay()}
-                className="px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-xs shrink-0"
-              >
-                دفع
-              </button>
-            )}
-          </div>
-          <div className="bg-white rounded-2xl border border-blue-100 p-5">
-            <div className="text-xs font-semibold text-slate-500">المدفوع سابقا</div>
-            <div className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
-              {profile.stats.paidAmount} دج
+            <div className="bg-white rounded-2xl border border-blue-100 p-5 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-semibold text-slate-500">غير المدفوع</div>
+                <div className="text-2xl font-bold text-blue-700 mt-1 tabular-nums">
+                  {profile.stats.unpaidAmount} دج
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  كامل الحصص المنجزة (لا يتأثر بالكريدي)
+                </div>
+              </div>
+              {profile.stats.unpaidAmount > 0 && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => handlePay()}
+                  className="px-4 py-2 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-xs shrink-0"
+                >
+                  دفع
+                </button>
+              )}
+            </div>
+            <div className="bg-white rounded-2xl border border-blue-100 p-5">
+              <div className="text-xs font-semibold text-slate-500">المدفوع سابقا</div>
+              <div className="text-2xl font-bold text-emerald-700 mt-1 tabular-nums">
+                {profile.stats.paidAmount} دج
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
-        {/* Monthly Income */}
-        <section className="bg-white rounded-2xl border border-blue-100 p-5">
-          <h2 className="font-display text-lg font-bold text-slate-900 mb-3">المداخيل الشهرية</h2>
-          {profile.monthlyIncome.length === 0 ? (
-            <div className="text-sm text-slate-500 py-4 text-center">لا توجد حصص منجزة</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm text-right">
-                <thead className="text-xs text-slate-500 border-b border-slate-100">
-                  <tr>
-                    <th className="py-2 px-3">الشهر</th>
-                    <th className="py-2 px-3">عدد الحصص</th>
-                    <th className="py-2 px-3">المستحق</th>
-                    <th className="py-2 px-3">حالة الدفع</th>
-                    {user.role === 'director' && <th className="py-2 px-3">إجراء</th>}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {profile.monthlyIncome.map((m) => (
-                    <tr key={m.month}>
-                      <td className="py-2.5 px-3 font-bold tabular-nums">{m.month}</td>
-                      <td className="py-2.5 px-3 tabular-nums">{m.sessionsCount}</td>
-                      <td className="py-2.5 px-3 font-bold tabular-nums">{m.totalShare} دج</td>
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`text-xs font-semibold ${
-                            m.isFullyPaid ? 'text-emerald-700' : 'text-amber-700'
-                          }`}
-                        >
-                          {m.isFullyPaid ? 'مدفوع' : `غير مدفوع (${m.unpaidShare} دج)`}
-                        </span>
-                      </td>
-                      {user.role === 'director' && (
+        {/* Director-only Monthly Income */}
+        {user.role === 'director' && (
+          <section className="bg-white rounded-2xl border border-blue-100 p-5">
+            <h2 className="font-display text-lg font-bold text-slate-900 mb-3">المداخيل الشهرية</h2>
+            {profile.monthlyIncome.length === 0 ? (
+              <div className="text-sm text-slate-500 py-4 text-center">لا توجد حصص منجزة</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-right">
+                  <thead className="text-xs text-slate-500 border-b border-slate-100">
+                    <tr>
+                      <th className="py-2 px-3">الشهر</th>
+                      <th className="py-2 px-3">عدد الحصص</th>
+                      <th className="py-2 px-3">المستحق</th>
+                      <th className="py-2 px-3">حالة الدفع</th>
+                      <th className="py-2 px-3">إجراء</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {profile.monthlyIncome.map((m) => (
+                      <tr key={m.month}>
+                        <td className="py-2.5 px-3 font-bold tabular-nums">{m.month}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{m.sessionsCount}</td>
+                        <td className="py-2.5 px-3 font-bold tabular-nums">{m.totalShare} دج</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`text-xs font-semibold ${
+                              m.isFullyPaid ? 'text-emerald-700' : 'text-amber-700'
+                            }`}
+                          >
+                            {m.isFullyPaid ? 'مدفوع' : `غير مدفوع (${m.unpaidShare} دج)`}
+                          </span>
+                        </td>
                         <td className="py-2.5 px-3">
                           {!m.isFullyPaid && (
                             <button
@@ -348,14 +368,14 @@ export function TeacherProfilePage({
                             </button>
                           )}
                         </td>
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Teacher Absence Notification & Students List */}
         <section className="bg-white rounded-2xl border border-blue-100 p-5 space-y-4">

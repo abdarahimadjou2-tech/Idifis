@@ -6,19 +6,27 @@ import {
   Laptop,
   MessageCircle,
   Plus,
+  Printer,
   QrCode,
   RefreshCw,
   Trash2,
   Upload,
   Wifi,
+  X,
 } from 'lucide-react';
 import { BarcodeSvg } from '../components/BarcodeSvg';
+import {
+  buildObserverBadgesPrintableHtml,
+  ObserverBadgePrintableCard,
+} from '../components/ObserverBadgeCard';
 import { QrCodeImg } from '../components/QrCodeImg';
-import { apiRequest, getAuthToken, getBaseUrl } from '../lib/api';
+import { apiRequest, getAuthToken, getBaseUrl, LOGO_PATH, triggerPrintPage } from '../lib/api';
+import { loadTransparentLogoDataUrl } from '../lib/transparentLogo';
 import {
   buildObserverLoginQrPayload,
   buildObserverPairQrPayload,
   calculateSessionValue,
+  DEFAULT_DROPIN_SESSION_PRICE,
   pickPreferredLanUrl,
 } from '../shared/rules';
 import {
@@ -59,6 +67,7 @@ interface CatalogData {
   subjects: Subject[];
   packages: PackageItem[];
   groups: GroupItem[];
+  dropInSessionPrice?: number;
 }
 
 export function AdminFinancePage({
@@ -89,7 +98,9 @@ export function AdminFinancePage({
   const [pkgSubjectId, setPkgSubjectId] = useState<number>(0);
   const [pkgName, setPkgName] = useState('');
   const [pkgSessions, setPkgSessions] = useState('4');
-  const [pkgPrice, setPkgPrice] = useState('2000');
+  const [pkgPrice, setPkgPrice] = useState('1600');
+  const [dropInPriceDraft, setDropInPriceDraft] = useState(String(DEFAULT_DROPIN_SESSION_PRICE));
+  const [savingDropInPrice, setSavingDropInPrice] = useState(false);
 
   // 3. Add Teacher
   const [tName, setTName] = useState('');
@@ -127,8 +138,11 @@ export function AdminFinancePage({
     lastError: string | null;
   } | null>(null);
   const [waIntervalDraft, setWaIntervalDraft] = useState('12');
+  const [printingObserver, setPrintingObserver] = useState<UserWithBadge | null>(null);
+  const [transparentLogoUrl, setTransparentLogoUrl] = useState<string>(LOGO_PATH);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const printObserverRef = useRef<HTMLDivElement | null>(null);
 
   const loadAll = useCallback(async () => {
     try {
@@ -147,6 +161,9 @@ export function AdminFinancePage({
       ]);
       setOverview(ov);
       setCatalog(cat);
+      if (typeof cat.dropInSessionPrice === 'number' && cat.dropInSessionPrice > 0) {
+        setDropInPriceDraft(String(cat.dropInSessionPrice));
+      }
       setUsers(usrs);
       setWaState(wa);
       setWaIntervalDraft(String(wa.intervalSeconds ?? 12));
@@ -175,6 +192,12 @@ export function AdminFinancePage({
   useEffect(() => {
     loadAll();
   }, [loadAll, refreshTick]);
+
+  useEffect(() => {
+    loadTransparentLogoDataUrl(LOGO_PATH)
+      .then((url) => setTransparentLogoUrl(url))
+      .catch(() => {});
+  }, []);
 
   const handleWaConnect = async () => {
     setBusy(true);
@@ -276,6 +299,29 @@ export function AdminFinancePage({
       await loadAll();
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر إضافة الباقة');
+    }
+  };
+
+  const handleSaveDropInPrice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(dropInPriceDraft);
+    if (!Number.isFinite(num) || num <= 0) {
+      notify('error', 'سعر الحصة الواحدة يجب أن يكون أكبر من 0');
+      return;
+    }
+    setSavingDropInPrice(true);
+    try {
+      const res = await apiRequest<{ dropInSessionPrice: number }>('/api/settings/dropin-price', {
+        method: 'PUT',
+        body: JSON.stringify({ price: num }),
+      });
+      setDropInPriceDraft(String(res.dropInSessionPrice));
+      notify('success', `تم اعتماد سعر الحصة الواحدة: ${res.dropInSessionPrice} دج`);
+      await loadAll();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر حفظ سعر الحصة');
+    } finally {
+      setSavingDropInPrice(false);
     }
   };
 
@@ -451,8 +497,44 @@ export function AdminFinancePage({
 
   const subjectMap = new Map(catalog.subjects.map((s) => [s.id, s]));
 
+  const handleDownloadSingleObserverHtml = async (obs: UserWithBadge) => {
+    const el = printObserverRef.current;
+    const svgByObserverId = new Map<number, string>();
+    const svg = el?.querySelector('svg');
+    if (svg) svgByObserverId.set(obs.id, svg.outerHTML);
+
+    const effectiveLanUrl =
+      selectedLanUrl || pickPreferredLanUrl(overview?.lanAddresses ?? [], window.location.origin);
+
+    try {
+      const htmlDoc = await buildObserverBadgesPrintableHtml({
+        observers: [obs],
+        getQrPayload: (u) =>
+          u.badgeCode && overview?.pairingCode
+            ? buildObserverLoginQrPayload(effectiveLanUrl, overview.pairingCode, u.badgeCode)
+            : '',
+        svgByObserverId,
+        logoSrc: transparentLogoUrl || LOGO_PATH,
+      });
+
+      const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `edifice-observer-${obs.id}-${new Date().toISOString().slice(0, 10)}.html`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify('success', 'تم تنزيل بطاقة دخول المراقب الجاهزة للطباعة');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تجهيز ملف الطباعة');
+    }
+  };
+
   return (
-    <div className="space-y-6">
+    <>
+    <div className={printingObserver ? 'no-print space-y-6' : 'space-y-6'}>
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-slate-900">الإدارة والمالية</h1>
@@ -616,7 +698,37 @@ export function AdminFinancePage({
 
       {/* 2. Packages */}
       <section className="bg-white rounded-2xl border border-blue-100 p-5 space-y-4">
-        <h2 className="font-display text-lg font-bold text-slate-900">الباقات والأسعار</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="font-display text-lg font-bold text-slate-900">الباقات والأسعار</h2>
+          <form
+            onSubmit={handleSaveDropInPrice}
+            className="flex flex-wrap items-center gap-2 bg-emerald-50/70 border border-emerald-200 rounded-xl px-3 py-1.5"
+          >
+            <label
+              htmlFor="admin-dropin-price"
+              className="text-xs font-bold text-emerald-900 whitespace-nowrap"
+            >
+              سعر الحصة (الدفع بالحصة):
+            </label>
+            <input
+              id="admin-dropin-price"
+              type="number"
+              min={1}
+              step="any"
+              value={dropInPriceDraft}
+              onChange={(e) => setDropInPriceDraft(e.target.value)}
+              className="w-24 px-2.5 py-1 rounded-lg border border-emerald-300 bg-white text-xs font-bold tabular-nums text-center"
+            />
+            <span className="text-xs font-semibold text-emerald-800">دج</span>
+            <button
+              type="submit"
+              disabled={savingDropInPrice}
+              className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+            >
+              {savingDropInPrice ? 'جارٍ الحفظ…' : 'حفظ'}
+            </button>
+          </form>
+        </div>
         <form onSubmit={handleAddPackage} className="grid grid-cols-1 sm:grid-cols-5 gap-3">
           <select
             value={pkgSubjectId}
@@ -669,6 +781,7 @@ export function AdminFinancePage({
           {catalog.packages.map((p) => {
             const subj = subjectMap.get(p.subjectId);
             const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
+            const dropInVal = catalog.dropInSessionPrice ?? DEFAULT_DROPIN_SESSION_PRICE;
             return (
               <div key={p.id} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm">
                 <div className="space-y-0.5">
@@ -678,12 +791,12 @@ export function AdminFinancePage({
                     </span>{' '}
                     — {p.name} ·{' '}
                     <span className="tabular-nums">
-                      {p.sessionsCount} حصص · {p.price} دج ({sessionVal} دج/حصة)
+                      {p.sessionsCount} حصص · {p.price} دج (اشتراك: {sessionVal} دج/حصة)
                     </span>
                   </div>
                   {p.barcode && (
                     <div className="text-xs text-blue-700 font-semibold tabular-nums">
-                      باركود الدفع بالحصة: <span dir="ltr">{p.barcode}</span>
+                      باركود الدفع بالحصة: <span dir="ltr">{p.barcode}</span> · {dropInVal} دج/حصة
                     </div>
                   )}
                 </div>
@@ -882,7 +995,17 @@ export function AdminFinancePage({
                     </span>
                   </div>
                   {u.role !== 'director' && (
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {u.badgeCode && (
+                        <button
+                          type="button"
+                          onClick={() => setPrintingObserver(u)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 border border-indigo-200 text-indigo-800 hover:bg-indigo-100 text-xs font-semibold flex items-center gap-1"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          <span>طباعة بطاقة الدخول</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => handleRotateObserverBadge(u.id)}
@@ -1297,5 +1420,91 @@ export function AdminFinancePage({
         </div>
       )}
     </div>
+
+    {/* Observer Login Badge Print Modal & Print-Only Sheet */}
+    {printingObserver && (
+      <>
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl border border-blue-200 max-w-xl w-full shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-blue-100 flex items-center justify-between gap-3 bg-blue-50/60">
+              <div>
+                <h2 className="font-display text-lg font-bold text-slate-900">
+                  طباعة بطاقة دخول المراقب — {printingObserver.name}
+                </h2>
+                <p className="text-xs text-slate-600">
+                  تحتوي على باركود USB ورمز QR للربط والدخول المباشر
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrintingObserver(null)}
+                aria-label="إغلاق نافذة الطباعة"
+                className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-6 bg-slate-100/80 flex justify-center">
+              <div ref={printObserverRef} className="w-full max-w-[390px]">
+                <ObserverBadgePrintableCard
+                  observer={printingObserver}
+                  qrPayload={
+                    printingObserver.badgeCode && overview?.pairingCode
+                      ? buildObserverLoginQrPayload(
+                          selectedLanUrl ||
+                            pickPreferredLanUrl(overview.lanAddresses ?? [], window.location.origin),
+                          overview.pairingCode,
+                          printingObserver.badgeCode
+                        )
+                      : ''
+                  }
+                  logoSrc={transparentLogoUrl}
+                />
+              </div>
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2 bg-white">
+              <button
+                type="button"
+                onClick={() => handleDownloadSingleObserverHtml(printingObserver)}
+                className="px-3.5 py-2 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-bold flex items-center gap-1.5"
+              >
+                <Download className="w-4 h-4" />
+                <span>تنزيل نسخة جاهزة للطباعة (HTML)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => triggerPrintPage().catch(() => {})}
+                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <Printer className="w-4 h-4" />
+                <span>طباعة الآن</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="hidden print-only p-4">
+          <div className="max-w-[380px] mx-auto">
+            <ObserverBadgePrintableCard
+              observer={printingObserver}
+              qrPayload={
+                printingObserver.badgeCode && overview?.pairingCode
+                  ? buildObserverLoginQrPayload(
+                      selectedLanUrl ||
+                        pickPreferredLanUrl(overview.lanAddresses ?? [], window.location.origin),
+                      overview.pairingCode,
+                      printingObserver.badgeCode
+                    )
+                  : ''
+              }
+              logoSrc={transparentLogoUrl}
+            />
+          </div>
+        </div>
+      </>
+    )}
+    </>
   );
 }

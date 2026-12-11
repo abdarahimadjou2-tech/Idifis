@@ -1,6 +1,6 @@
 import { OfflineQueuedScan } from '../shared/types';
 
-export const LOGO_PATH = '/src/assets/images/school_logo_1796653439964.jpg';
+export const LOGO_PATH = '/assets/aistudio/1796985867515_3c8d63f7.jpg';
 export const SCANNER_BANNER_PATH = '/src/assets/images/scanner_banner_1796653442707.jpg';
 
 // In-memory session token (never persisted in localStorage per security guidelines)

@@ -8,14 +8,17 @@ import {
   calculateTeacherShare,
   canRenewSubscription,
   checkObserverNoteCooldown,
+  DEFAULT_DROPIN_SESSION_PRICE,
   extractCounterFrom200Barcode,
   filterUnpaidAttendancesForMonth,
   formatTwoHourPeriodLabel,
   generateEan13,
+  generateObserverEan13,
   generatePackageEan13,
   getTwoHourWindowBounds,
   isValidAlgerianPhone,
   isValidLevel,
+  isValidObserverBadgeCode,
   OBSERVER_NOTE_INTERVAL_MS,
   resolveSubscriptionForScan,
   validateCardAssignment,
@@ -119,7 +122,12 @@ export class SchoolStore {
   }
 
   private generateBadgeCode(): string {
-    return `EDF-${crypto.randomBytes(5).toString('hex').toUpperCase()}`;
+    for (let attempt = 0; attempt < 25; attempt++) {
+      const candidate = generateObserverEan13(100000000 + crypto.randomInt(899999999));
+      const exists = this.db.prepare('SELECT 1 FROM users WHERE badgeCode = ?').get(candidate);
+      if (!exists) return candidate;
+    }
+    return generateObserverEan13(100000000 + (Date.now() % 899999999));
   }
 
   listUsersWithBadges(): UserWithBadge[] {
@@ -128,7 +136,7 @@ export class SchoolStore {
       .all() as UserWithBadge[];
 
     for (const row of rows) {
-      if (row.role === 'observer' && !row.badgeCode) {
+      if (row.role === 'observer' && (!row.badgeCode || !/^202\d{10}$/.test(row.badgeCode))) {
         const fresh = this.generateBadgeCode();
         this.db.prepare('UPDATE users SET badgeCode = ? WHERE id = ?').run(fresh, row.id);
         row.badgeCode = fresh;
@@ -139,7 +147,7 @@ export class SchoolStore {
 
   authenticateByBadgeCode(badgeCode: string): UserPublic | null {
     const clean = badgeCode.trim().toUpperCase();
-    if (!/^EDF-[A-Z0-9]{8,16}$/.test(clean)) return null;
+    if (!isValidObserverBadgeCode(clean)) return null;
     const row = this.db
       .prepare(
         "SELECT id, name, role, createdAt FROM users WHERE badgeCode = ? AND role = 'observer'"
@@ -381,6 +389,28 @@ export class SchoolStore {
       throw new Error('لا يمكن حذف باقة مستعملة في اشتراكات حالية');
     }
     this.db.prepare('DELETE FROM packages WHERE id = ?').run(id);
+  }
+
+  getDropInSessionPrice(): number {
+    const row = this.db
+      .prepare("SELECT value FROM app_meta WHERE key = 'dropInSessionPrice'")
+      .get() as { value: string } | undefined;
+    const parsed = row ? Number(row.value) : NaN;
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.round(parsed * 100) / 100;
+    }
+    return DEFAULT_DROPIN_SESSION_PRICE;
+  }
+
+  setDropInSessionPrice(price: number): number {
+    const num = Math.round(Number(price) * 100) / 100;
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new Error('سعر الحصة الواحدة يجب أن يكون أكبر من 0');
+    }
+    this.db
+      .prepare("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('dropInSessionPrice', ?)")
+      .run(String(num));
+    return num;
   }
 
   listGroups(): GroupItem[] {
@@ -668,7 +698,7 @@ export class SchoolStore {
     }));
   }
 
-  getStudentProfile(studentId: number) {
+  getStudentProfile(studentId: number, includeTeacherFinance = true) {
     const row = this.db.prepare('SELECT * FROM students WHERE id = ?').get(studentId) as
       | { id: number; fullName: string; parentPhone: string; level: Level; createdAt: string }
       | undefined;
@@ -701,10 +731,13 @@ export class SchoolStore {
            ORDER BY a.attendedAt DESC, a.id DESC`
         )
         .all(studentId) as AttendanceRecord[]
-    ).map((a) => ({
-      ...a,
-      isDropIn: a.subscriptionId === null,
-    }));
+    ).map((a) => {
+      if (includeTeacherFinance) {
+        return { ...a, isDropIn: a.subscriptionId === null };
+      }
+      const { teacherPercentage: _tp, ...rest } = a;
+      return { ...rest, isDropIn: a.subscriptionId === null };
+    });
 
     const totalPaid = Math.round(payments.reduce((acc, p) => acc + p.amount, 0) * 100) / 100;
     const totalCredit = subscriptions.reduce(
@@ -947,7 +980,7 @@ export class SchoolStore {
                 status: 'package_session_prompt',
                 pkg: pkgRow,
                 subject: subj,
-                defaultSessionPrice: calculateSessionValue(pkgRow.price, pkgRow.sessionsCount),
+                defaultSessionPrice: this.getDropInSessionPrice(),
               };
             }
           }
@@ -1171,7 +1204,7 @@ export class SchoolStore {
         throw new Error('أدخل اسم التلميذ لتسجيل الحصة');
       }
 
-      const defaultAmt = calculateSessionValue(pkg.price, pkg.sessionsCount);
+      const defaultAmt = this.getDropInSessionPrice();
       const amount =
         input.amount !== undefined && input.amount !== null
           ? Math.round(Number(input.amount) * 100) / 100
@@ -1782,7 +1815,7 @@ export class SchoolStore {
 
   // ================= TEACHERS & PAYOUTS =================
 
-  getTeachersOverview() {
+  getTeachersOverview(includeFinance = true) {
     const teachers = this.listTeachers();
     const subjects = this.listSubjects();
     const todayDow = new Date().getDay();
@@ -1798,6 +1831,20 @@ export class SchoolStore {
       .all(todayDow) as Array<
       GroupItem & { subjectName: string; subjectLevel: Level; teacherName: string; teacherId: number }
     >;
+
+    if (!includeFinance) {
+      return {
+        todayGroups,
+        teachers: teachers.map((t) => ({
+          id: t.id,
+          name: t.name,
+          createdAt: t.createdAt,
+          subjects: subjects
+            .filter((s) => s.teacherId === t.id)
+            .map(({ teacherPercentage: _tp, ...s }) => s),
+        })),
+      };
+    }
 
     const unpaidStats = this.db
       .prepare(
@@ -1823,7 +1870,7 @@ export class SchoolStore {
     };
   }
 
-  getTeacherProfile(teacherId: number, includePayouts: boolean) {
+  getTeacherProfile(teacherId: number, includeFinance: boolean) {
     const teacher = this.db.prepare('SELECT * FROM teachers WHERE id = ?').get(teacherId) as
       | Teacher
       | undefined;
@@ -1841,6 +1888,60 @@ export class SchoolStore {
           )
           .all(...subjectIds) as Array<GroupItem & { subjectName: string; subjectLevel: Level }>)
       : [];
+
+    const students = subjectIds.length
+      ? (this.db
+          .prepare(
+            `SELECT sub.id as subscriptionId,
+                    sub.studentId,
+                    st.fullName as studentName,
+                    st.parentPhone,
+                    st.level,
+                    sub.subjectId,
+                    subj.name as subjectName,
+                    sub.groupId,
+                    grp.name as groupName,
+                    sub.remainingSessions,
+                    sub.totalSessions
+             FROM subscriptions sub
+             JOIN students st ON st.id = sub.studentId
+             JOIN subjects subj ON subj.id = sub.subjectId
+             LEFT JOIN groups grp ON grp.id = sub.groupId
+             WHERE sub.subjectId IN (${subjectIds.map(() => '?').join(',')})
+               AND sub.remainingSessions > 0
+               AND sub.status != 'cancelled'
+             ORDER BY st.fullName ASC`
+          )
+          .all(...subjectIds) as Array<{
+          subscriptionId: number;
+          studentId: number;
+          studentName: string;
+          parentPhone: string;
+          level: Level;
+          subjectId: number;
+          subjectName: string;
+          groupId: number | null;
+          groupName: string | null;
+          remainingSessions: number;
+          totalSessions: number;
+        }>)
+      : [];
+
+    if (!includeFinance) {
+      return {
+        teacher: {
+          id: teacher.id,
+          name: teacher.name,
+          createdAt: teacher.createdAt,
+        },
+        subjects: subjects.map(({ teacherPercentage: _tp, ...s }) => s),
+        groups,
+        stats: null,
+        monthlyIncome: [],
+        students,
+        payouts: [],
+      };
+    }
 
     const attendances = this.db
       .prepare(
@@ -1890,51 +1991,9 @@ export class SchoolStore {
       monthlyMap.set(month, entry);
     }
 
-    const students = subjectIds.length
-      ? (this.db
-          .prepare(
-            `SELECT sub.id as subscriptionId,
-                    sub.studentId,
-                    st.fullName as studentName,
-                    st.parentPhone,
-                    st.level,
-                    sub.subjectId,
-                    subj.name as subjectName,
-                    sub.groupId,
-                    grp.name as groupName,
-                    sub.remainingSessions,
-                    sub.totalSessions
-             FROM subscriptions sub
-             JOIN students st ON st.id = sub.studentId
-             JOIN subjects subj ON subj.id = sub.subjectId
-             LEFT JOIN groups grp ON grp.id = sub.groupId
-             WHERE sub.subjectId IN (${subjectIds.map(() => '?').join(',')})
-               AND sub.remainingSessions > 0
-               AND sub.status != 'cancelled'
-             ORDER BY st.fullName ASC`
-          )
-          .all(...subjectIds) as Array<{
-          subscriptionId: number;
-          studentId: number;
-          studentName: string;
-          parentPhone: string;
-          level: Level;
-          subjectId: number;
-          subjectName: string;
-          groupId: number | null;
-          groupName: string | null;
-          remainingSessions: number;
-          totalSessions: number;
-        }>)
-      : [];
-
-    const payouts = includePayouts
-      ? (this.db
-          .prepare(
-            'SELECT * FROM teacher_payouts WHERE teacherId = ? ORDER BY createdAt DESC, id DESC'
-          )
-          .all(teacherId) as TeacherPayout[])
-      : [];
+    const payouts = this.db
+      .prepare('SELECT * FROM teacher_payouts WHERE teacherId = ? ORDER BY createdAt DESC, id DESC')
+      .all(teacherId) as TeacherPayout[];
 
     return {
       teacher,
@@ -2062,10 +2121,13 @@ export class SchoolStore {
            LIMIT 8`
         )
         .all() as AttendanceRecord[]
-    ).map((a) => ({
-      ...a,
-      isDropIn: a.subscriptionId === null,
-    }));
+    ).map((a) => {
+      if (includeFinanceMetrics) {
+        return { ...a, isDropIn: a.subscriptionId === null };
+      }
+      const { teacherPercentage: _tp, ...rest } = a;
+      return { ...rest, isDropIn: a.subscriptionId === null };
+    });
 
     const pendingMessagesCount = (
       this.db
@@ -2106,9 +2168,12 @@ export class SchoolStore {
       refundsTotal: Math.round(todayPayAgg.refundsTotal * 100) / 100,
       dropInCash: Math.round(todayPayAgg.dropInCash * 100) / 100,
       sessionsValue: Math.round(todayAttAgg.sessionsRevenue * 100) / 100,
-      teacherShares: Math.round(todayAttAgg.teacherShares * 100) / 100,
-      schoolProfit:
-        Math.round((todayAttAgg.sessionsRevenue - todayAttAgg.teacherShares) * 100) / 100,
+      teacherShares: includeFinanceMetrics
+        ? Math.round(todayAttAgg.teacherShares * 100) / 100
+        : null,
+      schoolProfit: includeFinanceMetrics
+        ? Math.round((todayAttAgg.sessionsRevenue - todayAttAgg.teacherShares) * 100) / 100
+        : null,
     };
 
     let finance = null;
@@ -2349,7 +2414,11 @@ export class SchoolStore {
     return tx();
   }
 
-  getDailyRevenue(dateYYYYMMDD: string, slotStartIso?: string) {
+  getDailyRevenue(
+    dateYYYYMMDD: string,
+    slotStartIso?: string,
+    includeTeacherFinance = true
+  ) {
     const payments = this.db
       .prepare(
         `SELECT p.*,
@@ -2427,16 +2496,16 @@ export class SchoolStore {
       sessionsCount: attAgg.sessionsCount,
       dropInSessionsCount: attAgg.dropInSessionsCount,
       sessionsValue: Math.round(attAgg.sessionsValue * 100) / 100,
-      teacherShares: Math.round(attAgg.teacherShares * 100) / 100,
-      schoolShare: Math.round(attAgg.schoolShare * 100) / 100,
+      teacherShares: includeTeacherFinance ? Math.round(attAgg.teacherShares * 100) / 100 : null,
+      schoolShare: includeTeacherFinance ? Math.round(attAgg.schoolShare * 100) / 100 : null,
       payments,
       last7Days,
       twoHourSummary,
     };
   }
 
-  getDailyAttendanceStats(dateYYYYMMDD: string) {
-    const attendances = (
+  getDailyAttendanceStats(dateYYYYMMDD: string, includeTeacherFinance = true) {
+    const rawAttendances = (
       this.db
         .prepare(
           `SELECT a.id,
@@ -2504,7 +2573,7 @@ export class SchoolStore {
     let totalSchoolShare = 0;
     let dropInCount = 0;
 
-    for (const a of attendances) {
+    for (const a of rawAttendances) {
       uniqueStudents.add(
         a.studentId ? `S:${a.studentId}` : `W:${(a.walkInStudentName || a.studentName || a.id)}`
       );
@@ -2526,6 +2595,10 @@ export class SchoolStore {
       if (a.isDropIn) cur.dropInCount += 1;
       subjectMap.set(a.subjectId, cur);
     }
+
+    const attendances = includeTeacherFinance
+      ? rawAttendances
+      : rawAttendances.map(({ teacherPercentage: _tp, ...rest }) => rest);
 
     const notesCount = (
       this.db
@@ -2555,7 +2628,7 @@ export class SchoolStore {
       subjectsCount: subjectMap.size,
       notesCount,
       totalSessionsValue,
-      totalSchoolShare,
+      totalSchoolShare: includeTeacherFinance ? totalSchoolShare : null,
       bySubject: Array.from(subjectMap.values()).sort((a, b) => b.count - a.count),
       last7Days,
       attendances,

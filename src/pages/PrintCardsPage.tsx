@@ -5,22 +5,35 @@ import {
   Eye,
   FileDown,
   Package,
+  Phone,
   Printer,
   QrCode,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { BarcodeSvg } from '../components/BarcodeSvg';
 import {
+  buildObserverBadgesPrintableHtml,
+  ObserverBadgePrintableCard,
+} from '../components/ObserverBadgeCard';
+import {
   apiRequest,
   getDesktopBridge,
+  LOGO_PATH,
   previewPrintPdf,
   savePrintPdf,
   triggerPrintPage,
 } from '../lib/api';
-import { calculateSessionValue } from '../shared/rules';
-import { PackageItem, Subject } from '../shared/types';
+import { loadTransparentLogoDataUrl } from '../lib/transparentLogo';
+import {
+  buildObserverLoginQrPayload,
+  DEFAULT_DROPIN_SESSION_PRICE,
+  pickPreferredLanUrl,
+  SCHOOL_PHONE,
+} from '../shared/rules';
+import { PackageItem, Subject, UserPublic, UserWithBadge } from '../shared/types';
 
 interface BarcodeRegistryStats {
   totalIssued: number;
@@ -29,7 +42,7 @@ interface BarcodeRegistryStats {
   lastPrintedAt: string | null;
 }
 
-type PrintTab = 'student_cards' | 'package_barcodes';
+type PrintTab = 'student_cards' | 'package_barcodes' | 'observer_badges';
 
 function escapeHtml(input: string): string {
   return input
@@ -40,11 +53,197 @@ function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
+function StudentPrintableCard({
+  code,
+  logoSrc,
+  compact = false,
+  withDataAttr = false,
+}: {
+  code: string;
+  logoSrc: string;
+  compact?: boolean;
+  withDataAttr?: boolean;
+}) {
+  return (
+    <div
+      {...(withDataAttr ? { 'data-barcode-card': code } : {})}
+      className={`relative overflow-hidden border-2 border-dashed border-sky-400/90 rounded-xl flex flex-col justify-between bg-gradient-to-br from-white via-sky-50/40 to-amber-50/30 break-inside-avoid ${
+        compact ? 'min-h-[205px]' : 'min-h-[222px] print:min-h-[205px]'
+      }`}
+    >
+      {/* Top luxury accent ribbon */}
+      <div className="relative z-10 h-1.5 w-full bg-gradient-to-l from-sky-500 via-cyan-400 to-amber-400" />
+
+      {/* Full transparent logo watermark (emblem + Edifice Elite wordmark) */}
+      <img
+        src={logoSrc}
+        alt=""
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute inset-x-0 top-9 mx-auto h-[126px] w-auto object-contain opacity-[0.24] z-0"
+      />
+
+      {/* Executive Card Header */}
+      <div className="relative z-10 flex items-center justify-between gap-2 px-3.5 pt-2 pb-1.5 border-b border-sky-200/70 bg-white/60">
+        <div className="flex items-center gap-2 min-w-0">
+          <img
+            src={logoSrc}
+            alt="شعار Edifice Elite"
+            className="w-12 h-12 object-contain shrink-0 drop-shadow-xs"
+          />
+          <div className="min-w-0 leading-tight">
+            <div className="font-display font-extrabold text-sm tracking-wide">
+              <span className="text-sky-700">Edifice</span>{' '}
+              <span className="text-amber-500">Elite</span>
+            </div>
+            <div className="text-[10px] font-bold text-slate-600 truncate">
+              مدرسة إيديفيس إيليت
+            </div>
+          </div>
+        </div>
+        <span className="px-2.5 py-0.5 rounded-full bg-sky-600 text-white text-[10px] font-extrabold shrink-0 shadow-xs">
+          بطاقة التلميذ
+        </span>
+      </div>
+
+      {/* Writable Student Fields */}
+      <div
+        className={`relative z-10 px-4 ${
+          compact ? 'py-1.5 space-y-1.5 text-xs' : 'py-2 space-y-1.5 text-[13px] print:text-xs'
+        } font-bold text-slate-950`}
+      >
+        <div className="flex items-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />
+          <span>الإسم : ............................................</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full bg-amber-500 shrink-0" />
+          <span>اللقب : ............................................</span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <span className="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0" />
+          <span>السنة : ............................................</span>
+        </div>
+      </div>
+
+      {/* Barcode & School Phone Strip */}
+      <div className="relative z-10 text-center">
+        <div className="px-3 pb-1.5">
+          <div className="inline-block bg-white/95 border border-sky-200/80 rounded-lg px-2.5 py-0.5 shadow-xs">
+            <BarcodeSvg value={code} height={compact ? 36 : 38} width={1.45} />
+          </div>
+        </div>
+        <div className="bg-slate-900 text-white px-3 py-1 flex items-center justify-center gap-1.5 text-[10.5px] font-bold">
+          <Phone className="w-3 h-3 text-cyan-400 shrink-0" />
+          <span>للاتصال بالمدرسة:</span>
+          <span dir="ltr" className="text-amber-300 tabular-nums tracking-wide">
+            {SCHOOL_PHONE}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function PackagePrintableCard({
+  pkg,
+  subject,
+  dropInSessionPrice,
+  logoSrc,
+  compact = false,
+  withDataAttr = false,
+}: {
+  pkg: PackageItem;
+  subject?: Subject;
+  dropInSessionPrice: number;
+  logoSrc: string;
+  compact?: boolean;
+  withDataAttr?: boolean;
+}) {
+  return (
+    <div
+      {...(withDataAttr ? { 'data-package-barcode': pkg.barcode } : {})}
+      className={`relative overflow-hidden border-2 border-dashed border-sky-500/90 rounded-xl flex flex-col justify-between bg-gradient-to-br from-white via-sky-50/45 to-amber-50/30 break-inside-avoid ${
+        compact ? 'min-h-[205px]' : 'min-h-[222px] print:min-h-[205px]'
+      }`}
+    >
+      {/* Top luxury accent ribbon */}
+      <div className="relative z-10 h-1.5 w-full bg-gradient-to-l from-emerald-500 via-sky-500 to-amber-400" />
+
+      {/* Full transparent logo watermark (emblem + Edifice Elite wordmark) */}
+      <img
+        src={logoSrc}
+        alt=""
+        aria-hidden="true"
+        className="pointer-events-none select-none absolute inset-x-0 top-9 mx-auto h-[126px] w-auto object-contain opacity-[0.24] z-0"
+      />
+
+      {/* Executive Card Header */}
+      <div className="relative z-10 flex items-center justify-between gap-2 px-3.5 pt-2 pb-1.5 border-b border-sky-200/70 bg-white/60">
+        <div className="flex items-center gap-2 min-w-0">
+          <img
+            src={logoSrc}
+            alt="شعار Edifice Elite"
+            className="w-12 h-12 object-contain shrink-0 drop-shadow-xs"
+          />
+          <div className="min-w-0 leading-tight">
+            <div className="font-display font-extrabold text-sm tracking-wide">
+              <span className="text-sky-700">Edifice</span>{' '}
+              <span className="text-amber-500">Elite</span>
+            </div>
+            <div className="text-[10px] font-bold text-slate-600 truncate">
+              مدرسة إيديفيس إيليت
+            </div>
+          </div>
+        </div>
+        <span className="px-2.5 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-extrabold shrink-0 shadow-xs">
+          الدفع بالحصة
+        </span>
+      </div>
+
+      {/* Subject & Session Info */}
+      <div className="relative z-10 px-3 py-1.5 text-center space-y-0.5">
+        <div
+          className={`font-display font-extrabold text-slate-950 ${
+            compact ? 'text-sm' : 'text-[15px] print:text-sm'
+          }`}
+        >
+          {subject?.name} ({subject?.level})
+        </div>
+        <div className="text-[11.5px] font-bold text-slate-700">
+          الأستاذ: {subject?.teacherName}
+        </div>
+        <div className="inline-block mt-0.5 px-2.5 py-0.5 rounded-full bg-sky-50/95 border border-sky-200 text-[11px] font-extrabold text-sky-800 tabular-nums">
+          {pkg.name} — {dropInSessionPrice} دج / حصة
+        </div>
+      </div>
+
+      {/* Barcode & School Phone Strip */}
+      <div className="relative z-10 text-center">
+        <div className="px-3 pb-1.5">
+          <div className="inline-block bg-white/95 border border-sky-200/80 rounded-lg px-2.5 py-0.5 shadow-xs">
+            <BarcodeSvg value={pkg.barcode} height={compact ? 36 : 38} width={1.45} />
+          </div>
+        </div>
+        <div className="bg-slate-900 text-white px-3 py-1 flex items-center justify-center gap-1.5 text-[10.5px] font-bold">
+          <Phone className="w-3 h-3 text-cyan-400 shrink-0" />
+          <span>للاتصال بالمدرسة:</span>
+          <span dir="ltr" className="text-amber-300 tabular-nums tracking-wide">
+            {SCHOOL_PHONE}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function PrintCardsPage({
+  user,
   notify,
 }: {
+  user: UserPublic;
   notify: (type: 'success' | 'error', msg: string) => void;
 }) {
+  const isDirector = user.role === 'director';
   const [activeTab, setActiveTab] = useState<PrintTab>('student_cards');
 
   // Student cards state
@@ -60,10 +259,21 @@ export function PrintCardsPage({
   // Package barcodes state
   const [packages, setPackages] = useState<PackageItem[]>([]);
   const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [dropInSessionPrice, setDropInSessionPrice] = useState<number>(DEFAULT_DROPIN_SESSION_PRICE);
   const [subjectFilter, setSubjectFilter] = useState<string>('all');
   const [selectedPkgIds, setSelectedPkgIds] = useState<number[]>([]);
   const [pkgPreviewOpen, setPkgPreviewOpen] = useState(false);
   const pkgContainerRef = useRef<HTMLDivElement | null>(null);
+  const [transparentLogoUrl, setTransparentLogoUrl] = useState<string>(LOGO_PATH);
+
+  // Observer login badges state (director only)
+  const [observers, setObservers] = useState<UserWithBadge[]>([]);
+  const [selectedObserverIds, setSelectedObserverIds] = useState<number[]>([]);
+  const [pairingCode, setPairingCode] = useState<string>('');
+  const [lanAddresses, setLanAddresses] = useState<string[]>([]);
+  const [selectedLanUrl, setSelectedLanUrl] = useState<string>('');
+  const [obsPreviewOpen, setObsPreviewOpen] = useState(false);
+  const obsContainerRef = useRef<HTMLDivElement | null>(null);
 
   const desktop = getDesktopBridge();
   const hasDesktopPdf = Boolean(desktop?.previewPdf);
@@ -73,14 +283,39 @@ export function PrintCardsPage({
       .then(setStats)
       .catch(() => {});
 
-    apiRequest<{ packages: PackageItem[]; subjects: Subject[] }>('/api/catalog')
+    apiRequest<{ packages: PackageItem[]; subjects: Subject[]; dropInSessionPrice?: number }>(
+      '/api/catalog'
+    )
       .then((cat) => {
         setPackages(cat.packages);
         setSubjects(cat.subjects);
         setSelectedPkgIds(cat.packages.map((p) => p.id));
+        if (typeof cat.dropInSessionPrice === 'number' && cat.dropInSessionPrice > 0) {
+          setDropInSessionPrice(cat.dropInSessionPrice);
+        }
       })
       .catch(() => {});
-  }, []);
+
+    if (isDirector) {
+      Promise.all([
+        apiRequest<UserWithBadge[]>('/api/users'),
+        apiRequest<{ pairingCode: string; lanAddresses: string[] }>('/api/admin/overview'),
+      ])
+        .then(([allUsers, ov]) => {
+          const obsOnly = allUsers.filter((u) => u.role === 'observer');
+          setObservers(obsOnly);
+          setSelectedObserverIds(obsOnly.map((u) => u.id));
+          setPairingCode(ov.pairingCode || '');
+          setLanAddresses(ov.lanAddresses || []);
+          setSelectedLanUrl((prev) => prev || pickPreferredLanUrl(ov.lanAddresses || [], window.location.origin));
+        })
+        .catch(() => {});
+    }
+
+    loadTransparentLogoDataUrl(LOGO_PATH)
+      .then((url) => setTransparentLogoUrl(url))
+      .catch(() => {});
+  }, [isDirector]);
 
   const subjectMap = useMemo(() => new Map(subjects.map((s) => [s.id, s])), [subjects]);
 
@@ -119,6 +354,32 @@ export function PrintCardsPage({
   const clearFilteredPackages = () => {
     const filteredSet = new Set(filteredPackages.map((p) => p.id));
     setSelectedPkgIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+  };
+
+  const effectiveLanUrl = selectedLanUrl || pickPreferredLanUrl(lanAddresses, window.location.origin);
+
+  const selectedObservers = useMemo(() => {
+    const idSet = new Set(selectedObserverIds);
+    return observers.filter((o) => idSet.has(o.id));
+  }, [observers, selectedObserverIds]);
+
+  const observerPages = useMemo(() => {
+    const out: UserWithBadge[][] = [];
+    for (let i = 0; i < selectedObservers.length; i += 8) {
+      out.push(selectedObservers.slice(i, i + 8));
+    }
+    return out;
+  }, [selectedObservers]);
+
+  const getObserverQrPayload = (obs: UserWithBadge) => {
+    if (!obs.badgeCode || !pairingCode) return '';
+    return buildObserverLoginQrPayload(effectiveLanUrl, pairingCode, obs.badgeCode);
+  };
+
+  const toggleObserverSelection = (obsId: number) => {
+    setSelectedObserverIds((prev) =>
+      prev.includes(obsId) ? prev.filter((id) => id !== obsId) : [...prev, obsId]
+    );
   };
 
   const markCurrentBatchPrinted = async (codes: string[]) => {
@@ -210,6 +471,48 @@ export function PrintCardsPage({
     }
   };
 
+  const buildSharedCardHtmlStyles = (borderColor: string) => `
+    @page { size: A4 portrait; margin: 10mm; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; background: #fff; color: #0f172a; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .toolbar { padding: 12px 16px; background: #eff6ff; border-bottom: 1px solid #bfdbfe; display: flex; justify-content: center; gap: 12px; }
+    .toolbar button { padding: 8px 18px; border: 0; border-radius: 8px; background: #1d4ed8; color: #fff; font-weight: 700; cursor: pointer; font-size: 14px; }
+    .a4-page { padding: 8px; page-break-after: always; break-after: page; }
+    .a4-page:last-child { page-break-after: auto; break-after: auto; }
+    .cards-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+    .card { position: relative; overflow: hidden; border: 2px dashed ${borderColor}; border-radius: 12px; min-height: 205px; display: flex; flex-direction: column; justify-content: space-between; break-inside: avoid; background: linear-gradient(135deg, #ffffff 0%, #f0f9ff 58%, #fffbeb 100%); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .top-ribbon { position: relative; z-index: 1; height: 6px; width: 100%; background: linear-gradient(270deg, #0ea5e9 0%, #22d3ee 50%, #f59e0b 100%); }
+    .card-watermark { position: absolute; left: 0; right: 0; top: 34px; margin: 0 auto; height: 126px; width: auto; object-fit: contain; opacity: 0.24; pointer-events: none; z-index: 0; }
+    .card-header, .card-fields, .card-footer { position: relative; z-index: 1; }
+    .card-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 14px 6px; border-bottom: 1px solid rgba(186, 230, 253, 0.8); background: rgba(255, 255, 255, 0.65); }
+    .brand-row { display: flex; align-items: center; gap: 8px; }
+    .header-logo { width: 46px; height: 46px; object-fit: contain; flex-shrink: 0; }
+    .brand-title { font-weight: 800; font-size: 14px; line-height: 1.15; }
+    .brand-edifice { color: #0369a1; }
+    .brand-elite { color: #f59e0b; }
+    .brand-sub { font-size: 9.5px; font-weight: 700; color: #475569; }
+    .badge-student { padding: 2px 10px; border-radius: 999px; background: #0284c7; color: #fff; font-size: 10px; font-weight: 800; }
+    .badge-pkg { padding: 2px 10px; border-radius: 999px; background: #059669; color: #fff; font-size: 10px; font-weight: 800; }
+    .card-fields { padding: 7px 16px; font-size: 12.5px; font-weight: 700; line-height: 1.65; color: #020617; }
+    .field-row { display: flex; align-items: center; gap: 6px; }
+    .dot-sky { width: 6px; height: 6px; border-radius: 999px; background: #0ea5e9; flex-shrink: 0; }
+    .dot-amber { width: 6px; height: 6px; border-radius: 999px; background: #f59e0b; flex-shrink: 0; }
+    .pkg-fields { text-align: center; padding: 6px 12px; }
+    .subj { font-weight: 800; font-size: 14.5px; color: #020617; }
+    .teacher { font-size: 11.5px; color: #334155; font-weight: 700; margin-top: 2px; }
+    .pkg-pill { display: inline-block; margin-top: 4px; padding: 2px 10px; border-radius: 999px; background: rgba(240, 249, 255, 0.95); border: 1px solid #bae6fd; font-size: 11px; color: #075985; font-weight: 800; }
+    .card-footer { text-align: center; }
+    .barcode-wrap { padding: 2px 12px 6px; }
+    .barcode-box { display: inline-block; background: rgba(255, 255, 255, 0.95); border: 1px solid rgba(186, 230, 253, 0.85); border-radius: 8px; padding: 2px 10px; }
+    .barcode-box svg { max-width: 100%; height: auto; display: block; }
+    .phone-bar { background: #0f172a; color: #fff; padding: 4px 10px; font-size: 10.5px; font-weight: 700; display: flex; align-items: center; justify-content: center; gap: 6px; }
+    .phone-num { color: #fcd34d; letter-spacing: 0.03em; }
+    @media print {
+      .toolbar { display: none !important; }
+      .a4-page { padding: 0; }
+    }
+  `;
+
   const handleDownloadPrintableHtml = async () => {
     const container = cardsContainerRef.current;
     if (!container || barcodes.length === 0) return;
@@ -226,6 +529,7 @@ export function PrintCardsPage({
       }
     });
 
+    const logoSrc = escapeHtml(transparentLogoUrl || LOGO_PATH);
     const pagesHtml = pages
       .map(
         (pageCards) => `
@@ -235,16 +539,32 @@ export function PrintCardsPage({
             .map(
               (code) => `
             <div class="card">
+              <div class="top-ribbon"></div>
+              <img class="card-watermark" src="${logoSrc}" alt="" aria-hidden="true" />
               <div class="card-header">
-                <div class="school-ar">EDIFICE ELITE</div>
-                <div class="school-fr">مدرسة إيديفيس إيليت</div>
+                <div class="brand-row">
+                  <img class="header-logo" src="${logoSrc}" alt="" />
+                  <div>
+                    <div class="brand-title"><span class="brand-edifice">Edifice</span> <span class="brand-elite">Elite</span></div>
+                    <div class="brand-sub">مدرسة إيديفيس إيليت</div>
+                  </div>
+                </div>
+                <span class="badge-student">بطاقة التلميذ</span>
               </div>
               <div class="card-fields">
-                <div>الإسم: ......................................</div>
-                <div>اللقب: ......................................</div>
-                <div>السنة: ......................................</div>
+                <div class="field-row"><span class="dot-sky"></span><span>الإسم : ............................................</span></div>
+                <div class="field-row"><span class="dot-amber"></span><span>اللقب : ............................................</span></div>
+                <div class="field-row"><span class="dot-sky"></span><span>السنة : ............................................</span></div>
               </div>
-              <div class="card-barcode">${svgMap.get(code) || escapeHtml(code)}</div>
+              <div class="card-footer">
+                <div class="barcode-wrap">
+                  <div class="barcode-box" dir="ltr">${svgMap.get(code) || escapeHtml(code)}</div>
+                </div>
+                <div class="phone-bar">
+                  <span>للاتصال بالمدرسة:</span>
+                  <span class="phone-num" dir="ltr">${escapeHtml(SCHOOL_PHONE)}</span>
+                </div>
+              </div>
             </div>`
             )
             .join('')}
@@ -258,27 +578,7 @@ export function PrintCardsPage({
 <head>
   <meta charset="UTF-8" />
   <title>بطاقات التلاميذ — EDIFICE ELITE</title>
-  <style>
-    @page { size: A4 portrait; margin: 10mm; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; background: #fff; color: #0f172a; }
-    .toolbar { padding: 12px 16px; background: #eff6ff; border-bottom: 1px solid #bfdbfe; display: flex; justify-content: center; gap: 12px; }
-    .toolbar button { padding: 8px 18px; border: 0; border-radius: 8px; background: #1d4ed8; color: #fff; font-weight: 700; cursor: pointer; font-size: 14px; }
-    .a4-page { padding: 8px; page-break-after: always; break-after: page; }
-    .a4-page:last-child { page-break-after: auto; break-after: auto; }
-    .cards-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-    .card { border: 2px dashed #94a3b8; border-radius: 12px; padding: 12px 14px; min-height: 196px; display: flex; flex-direction: column; justify-content: space-between; break-inside: avoid; }
-    .card-header { text-align: center; border-bottom: 1px solid #dbeafe; padding-bottom: 6px; }
-    .school-ar { font-weight: 800; font-size: 15px; color: #1e3a8a; }
-    .school-fr { font-size: 10px; font-weight: 700; color: #1d4ed8; }
-    .card-fields { margin: 8px 0; font-size: 13px; font-weight: 700; line-height: 1.75; }
-    .card-barcode { text-align: center; }
-    .card-barcode svg { max-width: 100%; height: auto; }
-    @media print {
-      .toolbar { display: none !important; }
-      .a4-page { padding: 0; }
-    }
-  </style>
+  <style>${buildSharedCardHtmlStyles('#38bdf8')}</style>
 </head>
 <body>
   <div class="toolbar">
@@ -352,6 +652,7 @@ export function PrintCardsPage({
       }
     });
 
+    const logoSrc = escapeHtml(transparentLogoUrl || LOGO_PATH);
     const pagesHtml = packagePages
       .map(
         (pagePkgs) => `
@@ -360,19 +661,34 @@ export function PrintCardsPage({
           ${pagePkgs
             .map((p) => {
               const subj = subjectMap.get(p.subjectId);
-              const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
               return `
             <div class="card">
+              <div class="top-ribbon"></div>
+              <img class="card-watermark" src="${logoSrc}" alt="" aria-hidden="true" />
               <div class="card-header">
-                <div class="school-ar">EDIFICE ELITE</div>
-                <div class="pkg-tag">باركود الباقة · الدفع بالحصة</div>
+                <div class="brand-row">
+                  <img class="header-logo" src="${logoSrc}" alt="" />
+                  <div>
+                    <div class="brand-title"><span class="brand-edifice">Edifice</span> <span class="brand-elite">Elite</span></div>
+                    <div class="brand-sub">مدرسة إيديفيس إيليت</div>
+                  </div>
+                </div>
+                <span class="badge-pkg">الدفع بالحصة</span>
               </div>
-              <div class="card-fields">
+              <div class="card-fields pkg-fields">
                 <div class="subj">${escapeHtml(subj?.name || '')} (${escapeHtml(subj?.level || '')})</div>
-                <div class="teacher">${escapeHtml(subj?.teacherName || '')}</div>
-                <div class="pkg-name">${escapeHtml(p.name)} — <strong>${sessionVal} دج / حصة</strong></div>
+                <div class="teacher">الأستاذ: ${escapeHtml(subj?.teacherName || '')}</div>
+                <div class="pkg-pill">${escapeHtml(p.name)} — ${dropInSessionPrice} دج / حصة</div>
               </div>
-              <div class="card-barcode">${svgMap.get(p.barcode) || escapeHtml(p.barcode)}</div>
+              <div class="card-footer">
+                <div class="barcode-wrap">
+                  <div class="barcode-box" dir="ltr">${svgMap.get(p.barcode) || escapeHtml(p.barcode)}</div>
+                </div>
+                <div class="phone-bar">
+                  <span>للاتصال بالمدرسة:</span>
+                  <span class="phone-num" dir="ltr">${escapeHtml(SCHOOL_PHONE)}</span>
+                </div>
+              </div>
             </div>`;
             })
             .join('')}
@@ -386,30 +702,7 @@ export function PrintCardsPage({
 <head>
   <meta charset="UTF-8" />
   <title>باركودات الباقات (الدفع بالحصة) — EDIFICE ELITE</title>
-  <style>
-    @page { size: A4 portrait; margin: 10mm; }
-    * { box-sizing: border-box; }
-    body { margin: 0; font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif; background: #fff; color: #0f172a; }
-    .toolbar { padding: 12px 16px; background: #eff6ff; border-bottom: 1px solid #bfdbfe; display: flex; justify-content: center; gap: 12px; }
-    .toolbar button { padding: 8px 18px; border: 0; border-radius: 8px; background: #1d4ed8; color: #fff; font-weight: 700; cursor: pointer; font-size: 14px; }
-    .a4-page { padding: 8px; page-break-after: always; break-after: page; }
-    .a4-page:last-child { page-break-after: auto; break-after: auto; }
-    .cards-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
-    .card { border: 2px dashed #1d4ed8; border-radius: 12px; padding: 12px 14px; min-height: 196px; display: flex; flex-direction: column; justify-content: space-between; break-inside: avoid; }
-    .card-header { text-align: center; border-bottom: 1px solid #dbeafe; padding-bottom: 6px; }
-    .school-ar { font-weight: 800; font-size: 15px; color: #1e3a8a; }
-    .pkg-tag { font-size: 11px; font-weight: 700; color: #047857; margin-top: 2px; }
-    .card-fields { margin: 8px 0; font-size: 13px; text-align: center; line-height: 1.6; }
-    .subj { font-weight: 800; font-size: 15px; color: #0f172a; }
-    .teacher { font-size: 12px; color: #475569; font-weight: 600; }
-    .pkg-name { font-size: 12px; color: #1d4ed8; font-weight: 700; margin-top: 2px; }
-    .card-barcode { text-align: center; }
-    .card-barcode svg { max-width: 100%; height: auto; }
-    @media print {
-      .toolbar { display: none !important; }
-      .a4-page { padding: 0; }
-    }
-  </style>
+  <style>${buildSharedCardHtmlStyles('#0ea5e9')}</style>
 </head>
 <body>
   <div class="toolbar">
@@ -431,11 +724,85 @@ export function PrintCardsPage({
     notify('success', 'تم تنزيل ملف باركودات الباقات الجاهز للطباعة');
   };
 
+  const handleObserverPrint = async () => {
+    try {
+      await triggerPrintPage();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر بدء الطباعة');
+    }
+  };
+
+  const handleObserverPreview = async () => {
+    if (hasDesktopPdf) {
+      setPdfBusy(true);
+      try {
+        await previewPrintPdf();
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'تعذر فتح معاينة PDF');
+      } finally {
+        setPdfBusy(false);
+      }
+      return;
+    }
+    setObsPreviewOpen(true);
+  };
+
+  const handleObserverSavePdf = async () => {
+    setPdfBusy(true);
+    try {
+      const savedPath = await savePrintPdf();
+      if (savedPath) {
+        notify('success', 'تم حفظ ملف بطاقات المراقبين بصيغة PDF');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر حفظ ملف PDF');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleDownloadObserverHtml = async () => {
+    const container = obsContainerRef.current;
+    if (!container || selectedObservers.length === 0) return;
+
+    const svgByObserverId = new Map<number, string>();
+    const cardEls = container.querySelectorAll<HTMLElement>('[data-observer-badge]');
+    cardEls.forEach((el) => {
+      const obsId = Number(el.dataset.observerBadge);
+      const svg = el.querySelector('svg');
+      if (obsId && svg) {
+        svgByObserverId.set(obsId, svg.outerHTML);
+      }
+    });
+
+    try {
+      const htmlDoc = await buildObserverBadgesPrintableHtml({
+        observers: selectedObservers,
+        getQrPayload: getObserverQrPayload,
+        svgByObserverId,
+        logoSrc: transparentLogoUrl || LOGO_PATH,
+      });
+
+      const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `edifice-observers-login-${new Date().toISOString().slice(0, 10)}.html`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify('success', 'تم تنزيل ملف بطاقات دخول المراقبين الجاهز للطباعة');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تجهيز ملف الطباعة');
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Mode Switcher */}
       <div className="no-print flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex bg-white p-1.5 rounded-2xl border border-blue-100 shadow-sm gap-1">
+        <div className="inline-flex flex-wrap bg-white p-1.5 rounded-2xl border border-blue-100 shadow-sm gap-1">
           <button
             type="button"
             onClick={() => setActiveTab('student_cards')}
@@ -460,6 +827,20 @@ export function PrintCardsPage({
             <Package className="w-4 h-4" />
             <span>باركودات الباقات (الدفع بالحصة)</span>
           </button>
+          {isDirector && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('observer_badges')}
+              className={`px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 transition-colors ${
+                activeTab === 'observer_badges'
+                  ? 'bg-[#1d4ed8] text-white shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-blue-50'
+              }`}
+            >
+              <UserCheck className="w-4 h-4" />
+              <span>بطاقات دخول المراقبين</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -572,30 +953,12 @@ export function PrintCardsPage({
                 >
                   <div className="grid grid-cols-2 gap-4 print:gap-3">
                     {pageCards.map((code) => (
-                      <div
+                      <StudentPrintableCard
                         key={code}
-                        data-barcode-card={code}
-                        className="border-2 border-dashed border-slate-400 rounded-xl p-4 print:p-3 flex flex-col justify-between bg-white min-h-[210px] print:min-h-[195px] break-inside-avoid"
-                      >
-                        <div className="text-center border-b border-blue-100 pb-2">
-                          <div className="font-display font-bold text-base text-blue-900">
-                            EDIFICE ELITE
-                          </div>
-                          <div className="text-[10px] text-blue-700 font-semibold">
-                            مدرسة إيديفيس إيليت
-                          </div>
-                        </div>
-
-                        <div className="space-y-2 my-3 print:my-2 text-sm font-semibold text-slate-800">
-                          <div>الإسم: ......................................</div>
-                          <div>اللقب: ......................................</div>
-                          <div>السنة: ......................................</div>
-                        </div>
-
-                        <div className="pt-1 text-center">
-                          <BarcodeSvg value={code} height={42} width={1.5} />
-                        </div>
-                      </div>
+                        code={code}
+                        logoSrc={transparentLogoUrl}
+                        withDataAttr
+                      />
                     ))}
                   </div>
                 </div>
@@ -652,29 +1015,12 @@ export function PrintCardsPage({
                       <div className="bg-white rounded-lg shadow-md border border-slate-300 p-6">
                         <div className="grid grid-cols-2 gap-3">
                           {pageCards.map((code) => (
-                            <div
+                            <StudentPrintableCard
                               key={code}
-                              className="border-2 border-dashed border-slate-400 rounded-xl p-3.5 flex flex-col justify-between bg-white min-h-[195px]"
-                            >
-                              <div className="text-center border-b border-blue-100 pb-1.5">
-                                <div className="font-display font-bold text-sm text-blue-900">
-                                  EDIFICE ELITE
-                                </div>
-                                <div className="text-[10px] text-blue-700 font-semibold">
-                                  مدرسة إيديفيس إيليت
-                                </div>
-                              </div>
-
-                              <div className="space-y-1.5 my-2 text-xs font-semibold text-slate-800">
-                                <div>الإسم: ......................................</div>
-                                <div>اللقب: ......................................</div>
-                                <div>السنة: ......................................</div>
-                              </div>
-
-                              <div className="pt-1 text-center">
-                                <BarcodeSvg value={code} height={38} width={1.45} />
-                              </div>
-                            </div>
+                              code={code}
+                              logoSrc={transparentLogoUrl}
+                              compact
+                            />
                           ))}
                         </div>
                       </div>
@@ -685,7 +1031,7 @@ export function PrintCardsPage({
             </div>
           )}
         </>
-      ) : (
+      ) : activeTab === 'package_barcodes' ? (
         <>
           <div className="no-print space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -778,7 +1124,6 @@ export function PrintCardsPage({
                   {filteredPackages.map((p) => {
                     const subj = subjectMap.get(p.subjectId);
                     const checked = selectedPkgIds.includes(p.id);
-                    const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
                     return (
                       <button
                         key={p.id}
@@ -798,7 +1143,7 @@ export function PrintCardsPage({
                           {checked ? '✓' : ''}
                         </span>
                         <span>
-                          {subj?.name} ({subj?.level}) — {p.name} ({sessionVal} دج/حصة)
+                          {subj?.name} ({subj?.level}) — {p.name} ({dropInSessionPrice} دج/حصة)
                         </span>
                       </button>
                     );
@@ -820,42 +1165,16 @@ export function PrintCardsPage({
                   className="bg-white p-6 rounded-2xl border border-blue-100 print:border-0 print:p-0 print:rounded-none print:shadow-none break-after-page last:break-after-auto"
                 >
                   <div className="grid grid-cols-2 gap-4 print:gap-3">
-                    {pagePkgs.map((p) => {
-                      const subj = subjectMap.get(p.subjectId);
-                      const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
-                      return (
-                        <div
-                          key={p.id}
-                          data-package-barcode={p.barcode}
-                          className="border-2 border-dashed border-blue-400 rounded-xl p-4 print:p-3 flex flex-col justify-between bg-white min-h-[210px] print:min-h-[195px] break-inside-avoid"
-                        >
-                          <div className="text-center border-b border-blue-100 pb-2">
-                            <div className="font-display font-bold text-base text-blue-900">
-                              EDIFICE ELITE
-                            </div>
-                            <div className="text-[11px] text-emerald-700 font-bold mt-0.5">
-                              باركود الباقة · الدفع بالحصة
-                            </div>
-                          </div>
-
-                          <div className="my-2.5 text-center space-y-1">
-                            <div className="font-display font-bold text-base text-slate-900">
-                              {subj?.name} ({subj?.level})
-                            </div>
-                            <div className="text-xs font-semibold text-slate-500">
-                              الأستاذ: {subj?.teacherName}
-                            </div>
-                            <div className="text-xs font-bold text-blue-700 tabular-nums">
-                              {p.name} — {sessionVal} دج / حصة
-                            </div>
-                          </div>
-
-                          <div className="pt-1 text-center">
-                            <BarcodeSvg value={p.barcode} height={42} width={1.5} />
-                          </div>
-                        </div>
-                      );
-                    })}
+                    {pagePkgs.map((p) => (
+                      <PackagePrintableCard
+                        key={p.id}
+                        pkg={p}
+                        subject={subjectMap.get(p.subjectId)}
+                        dropInSessionPrice={dropInSessionPrice}
+                        logoSrc={transparentLogoUrl}
+                        withDataAttr
+                      />
+                    ))}
                   </div>
                 </div>
               ))}
@@ -910,41 +1229,244 @@ export function PrintCardsPage({
                       </div>
                       <div className="bg-white rounded-lg shadow-md border border-slate-300 p-6">
                         <div className="grid grid-cols-2 gap-3">
-                          {pagePkgs.map((p) => {
-                            const subj = subjectMap.get(p.subjectId);
-                            const sessionVal = calculateSessionValue(p.price, p.sessionsCount);
-                            return (
-                              <div
-                                key={p.id}
-                                className="border-2 border-dashed border-blue-400 rounded-xl p-3.5 flex flex-col justify-between bg-white min-h-[195px]"
-                              >
-                                <div className="text-center border-b border-blue-100 pb-1.5">
-                                  <div className="font-display font-bold text-sm text-blue-900">
-                                    EDIFICE ELITE
-                                  </div>
-                                  <div className="text-[10px] text-emerald-700 font-bold">
-                                    باركود الباقة · الدفع بالحصة
-                                  </div>
-                                </div>
+                          {pagePkgs.map((p) => (
+                            <PackagePrintableCard
+                              key={p.id}
+                              pkg={p}
+                              subject={subjectMap.get(p.subjectId)}
+                              dropInSessionPrice={dropInSessionPrice}
+                              logoSrc={transparentLogoUrl}
+                              compact
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="no-print space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  طباعة بطاقات دخول المراقبين
+                </h1>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  تضم كل بطاقة باركود الدخول السريع لقارئ USB ورمز QR للربط والدخول المباشر من الكاميرا لأي جهاز مراقب
+                </p>
+              </div>
+            </div>
 
-                                <div className="my-2 text-center space-y-0.5">
-                                  <div className="font-bold text-sm text-slate-900">
-                                    {subj?.name} ({subj?.level})
-                                  </div>
-                                  <div className="text-[11px] text-slate-500 font-semibold">
-                                    {subj?.teacherName}
-                                  </div>
-                                  <div className="text-xs font-bold text-blue-700 tabular-nums">
-                                    {p.name} — {sessionVal} دج / حصة
-                                  </div>
-                                </div>
+            <div className="bg-white rounded-2xl border border-blue-100 p-5 space-y-4">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="flex flex-wrap items-end gap-3">
+                  <div>
+                    <label htmlFor="obs-lan-url" className="block text-xs font-semibold text-slate-600 mb-1">
+                      عنوان الخادم داخل رمز QR
+                    </label>
+                    <select
+                      id="obs-lan-url"
+                      dir="ltr"
+                      value={effectiveLanUrl}
+                      onChange={(e) => setSelectedLanUrl(e.target.value)}
+                      className="px-3 py-2.5 rounded-xl border border-blue-200 bg-white text-xs font-mono text-slate-800"
+                    >
+                      {(lanAddresses.length > 0
+                        ? Array.from(new Set([...lanAddresses, window.location.origin]))
+                        : [window.location.origin]
+                      ).map((addr) => (
+                        <option key={addr} value={addr}>
+                          {addr}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-                                <div className="pt-1 text-center">
-                                  <BarcodeSvg value={p.barcode} height={38} width={1.45} />
-                                </div>
-                              </div>
-                            );
-                          })}
+                  <button
+                    type="button"
+                    onClick={() => setSelectedObserverIds(observers.map((o) => o.id))}
+                    className="px-3.5 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-bold"
+                  >
+                    تحديد الكل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedObserverIds([])}
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold"
+                  >
+                    إلغاء التحديد
+                  </button>
+                </div>
+
+                {selectedObservers.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={pdfBusy}
+                      onClick={handleObserverPreview}
+                      className="px-4 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Eye className="w-4 h-4" />
+                      <span>{hasDesktopPdf ? 'معاينة PDF للطباعة' : 'معاينة قبل الطباعة'}</span>
+                    </button>
+
+                    {hasDesktopPdf && (
+                      <button
+                        type="button"
+                        disabled={pdfBusy}
+                        onClick={handleObserverSavePdf}
+                        className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <FileDown className="w-4 h-4" />
+                        <span>حفظ PDF</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadObserverHtml}
+                      className="px-4 py-2.5 rounded-xl border border-blue-200 bg-white hover:bg-blue-50 text-blue-800 font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>تنزيل للطباعة</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleObserverPrint}
+                      className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>طباعة ({selectedObservers.length})</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {observers.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {observers.map((obs) => {
+                    const checked = selectedObserverIds.includes(obs.id);
+                    return (
+                      <button
+                        key={obs.id}
+                        type="button"
+                        onClick={() => toggleObserverSelection(obs.id)}
+                        className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-colors flex items-center gap-2 ${
+                          checked
+                            ? 'bg-indigo-50 border-indigo-400 text-indigo-900'
+                            : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] ${
+                            checked ? 'bg-indigo-600 text-white' : 'border border-slate-300'
+                          }`}
+                        >
+                          {checked ? '✓' : ''}
+                        </span>
+                        <span>{obs.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {observers.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-blue-100 p-10 text-center text-sm text-slate-500 no-print">
+              لا يوجد مراقبون مسجلون حالياً. يمكنك إضافة مراقب جديد من صفحة الإدارة والمالية.
+            </div>
+          ) : selectedObservers.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-blue-100 p-10 text-center text-sm text-slate-500 no-print">
+              اختر مراقباً واحداً على الأقل لعرض وطباعة بطاقة دخوله.
+            </div>
+          ) : (
+            <div ref={obsContainerRef} className="space-y-8 print:space-y-0">
+              {observerPages.map((pageObs, pIdx) => (
+                <div
+                  key={pIdx}
+                  className="bg-white p-6 rounded-2xl border border-blue-100 print:border-0 print:p-0 print:rounded-none print:shadow-none break-after-page last:break-after-auto"
+                >
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 print:grid-cols-2 print:gap-3">
+                    {pageObs.map((obs) => (
+                      <ObserverBadgePrintableCard
+                        key={obs.id}
+                        observer={obs}
+                        qrPayload={getObserverQrPayload(obs)}
+                        logoSrc={transparentLogoUrl}
+                        withDataAttr
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {obsPreviewOpen && selectedObservers.length > 0 && (
+            <div className="no-print fixed inset-0 z-50 bg-slate-900/60 flex flex-col p-4 md:p-6">
+              <div className="bg-white rounded-2xl border border-blue-200 max-w-5xl w-full mx-auto flex flex-col max-h-full shadow-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-blue-100 flex flex-wrap items-center justify-between gap-3 bg-blue-50/60">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-900">
+                      معاينة طباعة بطاقات دخول المراقبين — ورق A4
+                    </h2>
+                    <p className="text-xs text-slate-600 tabular-nums">
+                      {selectedObservers.length} بطاقة موزعة على {observerPages.length} صفحة
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownloadObserverHtml}
+                      className="px-3.5 py-2 rounded-xl border border-blue-200 bg-white hover:bg-blue-50 text-blue-800 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>تنزيل نسخة جاهزة للطباعة (HTML)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleObserverPrint}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>طباعة الآن</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setObsPreviewOpen(false)}
+                      aria-label="إغلاق المعاينة"
+                      className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-y-auto bg-slate-200/75 p-4 md:p-6 space-y-6">
+                  {observerPages.map((pageObs, pIdx) => (
+                    <div key={pIdx} className="max-w-[794px] mx-auto space-y-2">
+                      <div className="text-xs font-bold text-slate-600 text-center tabular-nums">
+                        صفحة {pIdx + 1} من {observerPages.length}
+                      </div>
+                      <div className="bg-white rounded-lg shadow-md border border-slate-300 p-6">
+                        <div className="grid grid-cols-2 gap-3">
+                          {pageObs.map((obs) => (
+                            <ObserverBadgePrintableCard
+                              key={obs.id}
+                              observer={obs}
+                              qrPayload={getObserverQrPayload(obs)}
+                              logoSrc={transparentLogoUrl}
+                              compact
+                            />
+                          ))}
                         </div>
                       </div>
                     </div>

@@ -38,8 +38,8 @@ interface DashboardData {
     refundsTotal: number;
     dropInCash: number;
     sessionsValue: number;
-    teacherShares: number;
-    schoolProfit: number;
+    teacherShares: number | null;
+    schoolProfit: number | null;
   };
   twoHourPayments: {
     periodLabel: string;
@@ -183,9 +183,15 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
         </div>
       </div>
 
-      {/* Today's Profits & Daily Stats Strip (Equal for both Observer & Director) */}
+      {/* Today's Cash & Daily Stats Strip */}
       {data?.todayStats && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div
+          className={`grid grid-cols-1 sm:grid-cols-2 ${
+            user.role === 'director' && data.todayStats.schoolProfit !== null
+              ? 'lg:grid-cols-4'
+              : 'lg:grid-cols-3'
+          } gap-4`}
+        >
           <button
             type="button"
             onClick={() => onNavigate('daily_revenue')}
@@ -209,22 +215,26 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={() => onNavigate('daily_revenue')}
-            className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-slate-500">أرباح المدرسة اليوم</span>
-              <TrendingUp className="w-4 h-4 text-emerald-600" />
-            </div>
-            <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
-              {data.todayStats.schoolProfit.toLocaleString('fr-DZ')} دج
-            </div>
-            <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
-              حصة الأساتذة اليوم: {data.todayStats.teacherShares.toLocaleString('fr-DZ')} دج
-            </div>
-          </button>
+          {user.role === 'director' &&
+            data.todayStats.schoolProfit !== null &&
+            data.todayStats.teacherShares !== null && (
+              <button
+                type="button"
+                onClick={() => onNavigate('daily_revenue')}
+                className="text-right bg-white rounded-2xl border border-blue-100 hover:border-blue-400 hover:bg-blue-50/30 transition-colors p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-500">أرباح المدرسة اليوم</span>
+                  <TrendingUp className="w-4 h-4 text-emerald-600" />
+                </div>
+                <div className="text-2xl font-bold text-emerald-700 mt-1.5 tabular-nums">
+                  {data.todayStats.schoolProfit.toLocaleString('fr-DZ')} دج
+                </div>
+                <div className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                  حصة الأساتذة اليوم: {data.todayStats.teacherShares.toLocaleString('fr-DZ')} دج
+                </div>
+              </button>
+            )}
 
           <button
             type="button"

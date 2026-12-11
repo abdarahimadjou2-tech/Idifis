@@ -326,6 +326,7 @@ export default function App() {
           />
         ) : activePage === 'today_attendance' ? (
           <TodayAttendancePage
+            user={currentUser}
             refreshTick={refreshTick}
             onOpenStudentProfile={(id) => {
               setSelectedStudentId(id);
@@ -351,6 +352,7 @@ export default function App() {
           />
         ) : activePage === 'teachers' ? (
           <TeachersPage
+            user={currentUser}
             refreshTick={refreshTick}
             onOpenTeacher={(id) => {
               setSelectedTeacherId(id);
@@ -366,9 +368,9 @@ export default function App() {
             notify={notify}
           />
         ) : activePage === 'daily_revenue' ? (
-          <DailyRevenuePage refreshTick={refreshTick} notify={notify} />
+          <DailyRevenuePage user={currentUser} refreshTick={refreshTick} notify={notify} />
         ) : activePage === 'print_cards' ? (
-          <PrintCardsPage notify={notify} />
+          <PrintCardsPage user={currentUser} notify={notify} />
         ) : activePage === 'admin_finance' ? (
           <AdminFinancePage
             refreshTick={refreshTick}

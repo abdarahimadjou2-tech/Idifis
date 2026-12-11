@@ -13,19 +13,23 @@ import {
   canRenewSubscription,
   checkObserverNoteCooldown,
   clampAutoSendIntervalSec,
+  DEFAULT_DROPIN_SESSION_PRICE,
   filterUnpaidAttendancesForMonth,
   formatAlgerianWhatsAppPhone,
   formatTwoHourPeriodLabel,
   formatWhatsAppJid,
   generateEan13,
+  generateObserverEan13,
   generatePackageEan13,
   isValidAlgerianPhone,
   isValidEan13,
   parseObserverScanPayload,
   pickPreferredLanUrl,
+  SCHOOL_PHONE,
   resolveSubscriptionForScan,
   validateCardAssignment,
 } from './rules';
+import { extractTransparentLogoPixels } from '../lib/transparentLogo';
 import { GroupItem, Subscription } from './types';
 
 test('EAN-13 generation starts with 200 and passes check digit validation', () => {
@@ -213,6 +217,23 @@ test('Observer pairing & quick-login barcode/QR payload parsing and URL safety',
     pairingCode: '483492',
   });
 
+  const obsEan13 = generateObserverEan13(123456789);
+  assert.equal(obsEan13.startsWith('202'), true);
+  assert.equal(isValidEan13(obsEan13), true);
+
+  assert.deepEqual(parseObserverScanPayload(obsEan13), {
+    kind: 'login',
+    badgeCode: obsEan13,
+  });
+
+  const eanQr = buildObserverLoginQrPayload('http://192.168.1.25:3000', '483492', obsEan13);
+  assert.deepEqual(parseObserverScanPayload(eanQr), {
+    kind: 'pair_and_login',
+    serverUrl: 'http://192.168.1.25:3000',
+    pairingCode: '483492',
+    badgeCode: obsEan13,
+  });
+
   const fullQr = buildObserverLoginQrPayload(
     'http://192.168.1.25:3000',
     '483492',
@@ -230,10 +251,11 @@ test('Observer pairing & quick-login barcode/QR payload parsing and URL safety',
     badgeCode: 'EDF-9988AABBCC',
   });
 
-  // Reject unsafe schemes or malformed payloads
+  // Reject unsafe schemes, invalid EAN-13 check digits, or student 200... cards
   assert.equal(parseObserverScanPayload('EDIFICE|P|javascript:alert(1)|483492'), null);
   assert.equal(parseObserverScanPayload('EDIFICE|L|http://192.168.1.25:3000|12|EDF-AABBCCDD'), null);
   assert.equal(parseObserverScanPayload('2000000000015'), null);
+  assert.equal(parseObserverScanPayload('2020000000019'), null);
 
   // Prefer real private LAN IP over APIPA link-local
   assert.equal(
@@ -297,5 +319,55 @@ test('Package EAN-13 barcode generation and subscription cancellation refund cal
   };
   assert.equal(resolveSubscriptionForScan([cancelledSub], new Map()).kind, 'none');
   assert.equal(canRenewSubscription([cancelledSub]), true);
+});
+
+test('Default session price is 400 DA, school phone matches, and logo extractor clears outer slate while keeping center emblem', () => {
+  assert.equal(DEFAULT_DROPIN_SESSION_PRICE, 400);
+  assert.equal(SCHOOL_PHONE, '+213 770 23 42 16');
+
+  // Create a synthetic 20x20 image:
+  // - slate background RGB(48, 56, 62) everywhere
+  // - cyan ring around (4..15, 2..11) RGB(0, 200, 255)
+  // - black 'E' inside the ring (7..12, 4..9) RGB(10, 12, 14)
+  // - gold text pixel at bottom (y=16, x=8) RGB(245, 165, 20) with a slate hole at (y=16, x=10)
+  const w = 20;
+  const h = 20;
+  const data = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x: number, y: number, r: number, g: number, b: number) => {
+    const i = (y * w + x) * 4;
+    data[i] = r;
+    data[i + 1] = g;
+    data[i + 2] = b;
+    data[i + 3] = 255;
+  };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      setPx(x, y, 48, 56, 62);
+    }
+  }
+  for (let y = 2; y <= 11; y++) {
+    for (let x = 4; x <= 15; x++) {
+      setPx(x, y, 0, 200, 255);
+    }
+  }
+  for (let y = 4; y <= 9; y++) {
+    for (let x = 7; x <= 12; x++) {
+      setPx(x, y, 10, 12, 14);
+    }
+  }
+  setPx(8, 16, 245, 165, 20);
+
+  extractTransparentLogoPixels(data, w, h);
+
+  // Outer corner cleared
+  assert.equal(data[3], 0);
+  // Cyan ring kept
+  assert.equal(data[(3 * w + 5) * 4 + 3], 255);
+  // Inner black E kept
+  assert.equal(data[(6 * w + 9) * 4 + 3], 255);
+  // Gold bottom wordmark kept
+  assert.equal(data[(16 * w + 8) * 4 + 3], 255);
+  // Bottom text-zone slate hole cleared
+  assert.equal(data[(16 * w + 10) * 4 + 3], 0);
 });
 

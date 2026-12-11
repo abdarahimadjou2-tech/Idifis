@@ -22,7 +22,7 @@ import {
 } from '../lib/api';
 import {
   buildWhatsAppDesktopUrl,
-  calculateSessionValue,
+  DEFAULT_DROPIN_SESSION_PRICE,
   formatArabicDateTime,
 } from '../shared/rules';
 import {
@@ -67,6 +67,7 @@ export function ScannerPage({
   const [renewBusy, setRenewBusy] = useState(false);
 
   // Package barcode pay-per-session prompt state
+  const [dropInSessionPrice, setDropInSessionPrice] = useState<number>(DEFAULT_DROPIN_SESSION_PRICE);
   const [pkgStudentName, setPkgStudentName] = useState('');
   const [pkgSelectedStudentId, setPkgSelectedStudentId] = useState<number | null>(null);
   const [pkgSessionPrice, setPkgSessionPrice] = useState('');
@@ -86,12 +87,17 @@ export function ScannerPage({
       const [dash, studs, cat] = await Promise.all([
         apiRequest<{ todayAttendanceCount: number }>('/api/dashboard'),
         apiRequest<Student[]>('/api/students'),
-        apiRequest<{ packages: PackageItem[]; subjects: Subject[] }>('/api/catalog'),
+        apiRequest<{ packages: PackageItem[]; subjects: Subject[]; dropInSessionPrice?: number }>(
+          '/api/catalog'
+        ),
       ]);
       setTodayCount(dash.todayAttendanceCount);
       setStudents(studs);
       setPackages(cat.packages);
       setSubjects(cat.subjects);
+      if (typeof cat.dropInSessionPrice === 'number' && cat.dropInSessionPrice > 0) {
+        setDropInSessionPrice(cat.dropInSessionPrice);
+      }
     } catch {
       // keep existing state when offline
     }
@@ -123,12 +129,12 @@ export function ScannerPage({
         status: 'package_session_prompt',
         pkg,
         subject: subj,
-        defaultSessionPrice: calculateSessionValue(pkg.price, pkg.sessionsCount),
+        defaultSessionPrice: dropInSessionPrice,
       });
       setBarcodeInput('');
       return true;
     },
-    [subjectMap]
+    [subjectMap, dropInSessionPrice]
   );
 
   const executeScan = async (payload: {

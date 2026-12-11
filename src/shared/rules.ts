@@ -72,10 +72,26 @@ export function generatePackageEan13(packageId: number): string {
   return `${base12}${computeEan13CheckDigit(base12)}`;
 }
 
+export function generateObserverEan13(sequenceOrSeed: number): string {
+  if (!Number.isInteger(sequenceOrSeed) || sequenceOrSeed < 1 || sequenceOrSeed > 999999999) {
+    throw new Error('Invalid observer barcode sequence number');
+  }
+  const base12 = `202${String(sequenceOrSeed).padStart(9, '0')}`;
+  return `${base12}${computeEan13CheckDigit(base12)}`;
+}
+
 export function isValidEan13(barcode: string): boolean {
   if (!/^\d{13}$/.test(barcode)) return false;
   const expected = computeEan13CheckDigit(barcode.slice(0, 12));
   return barcode[12] === expected;
+}
+
+export function isValidObserverBadgeCode(code: string): boolean {
+  const clean = code.trim().toUpperCase();
+  if (/^202\d{10}$/.test(clean) && isValidEan13(clean)) {
+    return true;
+  }
+  return /^EDF-[A-Z0-9]{8,16}$/.test(clean);
 }
 
 export function extractCounterFrom200Barcode(barcode: string): number {
@@ -86,6 +102,9 @@ export function extractCounterFrom200Barcode(barcode: string): number {
 export function calculateCredit(price: number, paidAmount: number): number {
   return Math.max(0, Math.round((price - paidAmount) * 100) / 100);
 }
+
+export const DEFAULT_DROPIN_SESSION_PRICE = 400;
+export const SCHOOL_PHONE = '+213 770 23 42 16';
 
 export function calculateSessionValue(price: number, totalSessions: number): number {
   if (totalSessions <= 0) return 0;
@@ -306,11 +325,15 @@ export type ObserverScanAction =
   | { kind: 'pair_and_login'; serverUrl: string; pairingCode: string; badgeCode: string }
   | { kind: 'login'; badgeCode: string };
 
+function normalizeDigits(input: string): string {
+  return input.replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
 export function parseObserverScanPayload(raw: string): ObserverScanAction | null {
-  const trimmed = raw.trim();
+  const trimmed = normalizeDigits(raw.trim());
   if (!trimmed) return null;
 
-  if (/^EDF-[A-Z0-9]{8,16}$/i.test(trimmed)) {
+  if (isValidObserverBadgeCode(trimmed)) {
     return { kind: 'login', badgeCode: trimmed.toUpperCase() };
   }
 
@@ -329,7 +352,7 @@ export function parseObserverScanPayload(raw: string): ObserverScanAction | null
     if (
       !isSafeHttpUrl(serverUrl) ||
       !/^\d{6}$/.test(pairingCode) ||
-      !/^EDF-[A-Z0-9]{8,16}$/.test(badgeCode)
+      !isValidObserverBadgeCode(badgeCode)
     ) {
       return null;
     }

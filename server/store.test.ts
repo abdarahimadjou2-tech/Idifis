@@ -166,6 +166,7 @@ test('Monthly teacher payout settles only target month attendances', () => {
   assert.equal(payoutOct.amount, 300); // 500 * 60%
 
   const prof = store.getTeacherProfile(t.id, true)!;
+  assert.ok(prof.stats);
   assert.equal(prof.stats.paidAmount, 300);
   assert.equal(prof.stats.unpaidAmount, 300);
 });
@@ -229,17 +230,23 @@ test('Bulk message queue, oldest pending lookup, and WhatsApp sent/failed status
 test('Observer badge barcode authenticates observer and invalidates old code upon rotation', () => {
   const { store } = makeStore();
   const obs = store.createObserver('كريم المراقب', '4321');
-  assert.ok(obs.badgeCode && obs.badgeCode.startsWith('EDF-'));
+  assert.ok(obs.badgeCode && obs.badgeCode.startsWith('202') && isValidEan13(obs.badgeCode));
 
-  const authed = store.authenticateByBadgeCode(obs.badgeCode.toLowerCase());
+  const authed = store.authenticateByBadgeCode(obs.badgeCode);
   assert.ok(authed);
   assert.equal(authed.id, obs.id);
   assert.equal(authed.role, 'observer');
 
   const rotated = store.rotateObserverBadge(obs.id);
+  assert.ok(rotated.startsWith('202') && isValidEan13(rotated));
   assert.notEqual(rotated, obs.badgeCode);
   assert.equal(store.authenticateByBadgeCode(obs.badgeCode), null);
   assert.equal(store.authenticateByBadgeCode(rotated)?.id, obs.id);
+
+  // Legacy EDF- code is auto-upgraded to 202 EAN-13 on listUsersWithBadges()
+  store.db.prepare('UPDATE users SET badgeCode = ? WHERE id = ?').run('EDF-LEGACY1234', obs.id);
+  const upgraded = store.listUsersWithBadges().find((u) => u.id === obs.id);
+  assert.ok(upgraded?.badgeCode && upgraded.badgeCode.startsWith('202') && isValidEan13(upgraded.badgeCode));
 });
 
 test('Undo attendance restores session and cancels pending message; prevents undo after teacher payout', () => {
@@ -501,11 +508,13 @@ test('Package barcode scan prompts for student name, records pay-per-session dro
   assert.equal(pkg.barcode.startsWith('201'), true);
   assert.equal(isValidEan13(pkg.barcode), true);
 
+  assert.equal(store.getDropInSessionPrice(), 400);
+
   const scanRes = store.scanAttendance({ barcode: pkg.barcode });
   assert.equal(scanRes.status, 'package_session_prompt');
   if (scanRes.status === 'package_session_prompt') {
     assert.equal(scanRes.pkg.id, pkg.id);
-    assert.equal(scanRes.defaultSessionPrice, 500);
+    assert.equal(scanRes.defaultSessionPrice, 400);
   }
 
   const dropIn = store.recordPackageSession({
@@ -514,7 +523,7 @@ test('Package barcode scan prompts for student name, records pay-per-session dro
     clientMutationId: 'dropin-mut-1',
   });
   assert.equal(dropIn.status, 'package_session_success');
-  assert.equal(dropIn.amount, 500);
+  assert.equal(dropIn.amount, 400);
   assert.equal(dropIn.attendance.isDropIn, true);
   assert.equal(dropIn.attendance.subscriptionId, null);
 
@@ -526,30 +535,41 @@ test('Package barcode scan prompts for student name, records pay-per-session dro
   });
   assert.equal(dropInRetry.attendance.id, dropIn.attendance.id);
 
-  // Verify Observer dashboard, DailyRevenue, DailyAttendanceStats, and teacher share
+  // Verify Observer dashboard hides teacher shares & school profit while keeping cash/sessions stats
   const obsDash = store.getDashboardSummary(false);
   assert.equal(obsDash.todayStats.todayDropInCount, 1);
-  assert.equal(obsDash.todayStats.dropInCash, 500);
-  assert.equal(obsDash.todayStats.cashReceived, 500);
-  assert.equal(obsDash.todayStats.sessionsValue, 500);
-  assert.equal(obsDash.todayStats.teacherShares, 300);
-  assert.equal(obsDash.todayStats.schoolProfit, 200);
-  assert.equal(obsDash.twoHourPayments.totalAmount, 500);
-  assert.equal(obsDash.twoHourPayments.byType.session_dropin, 500);
+  assert.equal(obsDash.todayStats.dropInCash, 400);
+  assert.equal(obsDash.todayStats.cashReceived, 400);
+  assert.equal(obsDash.todayStats.sessionsValue, 400);
+  assert.equal(obsDash.todayStats.teacherShares, null);
+  assert.equal(obsDash.todayStats.schoolProfit, null);
+  assert.equal(obsDash.twoHourPayments.totalAmount, 400);
+  assert.equal(obsDash.twoHourPayments.byType.session_dropin, 400);
+
+  // Director dashboard sees full teacher shares & school profit breakdown (60% of 400 = 240, school = 160)
+  const dirDash = store.getDashboardSummary(true);
+  assert.equal(dirDash.todayStats.teacherShares, 240);
+  assert.equal(dirDash.todayStats.schoolProfit, 160);
 
   const todayStr = new Date().toISOString().slice(0, 10);
-  const rev = store.getDailyRevenue(todayStr);
-  assert.equal(rev.dropInCash, 500);
-  assert.equal(rev.dropInSessionsCount, 1);
-  assert.equal(rev.schoolShare, 200);
+  const obsRev = store.getDailyRevenue(todayStr, undefined, false);
+  assert.equal(obsRev.dropInCash, 400);
+  assert.equal(obsRev.dropInSessionsCount, 1);
+  assert.equal(obsRev.teacherShares, null);
+  assert.equal(obsRev.schoolShare, null);
 
-  const stats = store.getDailyAttendanceStats(todayStr);
-  assert.equal(stats.totalAttendances, 1);
-  assert.equal(stats.dropInCount, 1);
-  assert.equal(stats.uniqueStudentsCount, 1);
+  const dirRev = store.getDailyRevenue(todayStr, undefined, true);
+  assert.equal(dirRev.teacherShares, 240);
+  assert.equal(dirRev.schoolShare, 160);
+
+  const obsStats = store.getDailyAttendanceStats(todayStr, false);
+  assert.equal(obsStats.totalAttendances, 1);
+  assert.equal(obsStats.dropInCount, 1);
+  assert.equal(obsStats.uniqueStudentsCount, 1);
+  assert.equal(obsStats.totalSchoolShare, null);
 
   const teacherProf = store.getTeacherProfile(t.id, true)!;
-  assert.equal(teacherProf.stats.unpaidAmount, 300);
+  assert.equal(teacherProf.stats!.unpaidAmount, 240);
 
   // Undo deletes both the drop-in attendance and payment
   store.undoAttendance(dropIn.attendance.id);
@@ -603,7 +623,7 @@ test('Cancelling a subscription after 1 studied session records negative refund 
 
   // Teacher still earns 60% of the 1 studied session (300 دج)
   const teacherProf = store.getTeacherProfile(t.id, true)!;
-  assert.equal(teacherProf.stats.unpaidAmount, 300);
+  assert.equal(teacherProf.stats!.unpaidAmount, 300);
 
   // Cancelled card can no longer be scanned for that cancelled sub
   const postCancelScan = store.scanAttendance({ barcode: card });
@@ -640,7 +660,7 @@ test('Teacher share and payout are 100% independent of student credit (teacher i
   assert.equal(adminOv.unpaidTeachers[0].unpaidAmount, 600);
 
   const teacherProf = store.getTeacherProfile(t.id, true)!;
-  assert.equal(teacherProf.stats.unpaidAmount, 600);
+  assert.equal(teacherProf.stats!.unpaidAmount, 600);
 
   // Director pays teacher full 600 DZD even with 0 cash collected from student
   const payout = store.payTeacher(t.id);
@@ -650,8 +670,8 @@ test('Teacher share and payout are 100% independent of student credit (teacher i
   // Later settling the student's credit updates school cash without altering or double-paying teacher
   store.settleCredit(reg1.subscriptionId, 2000);
   const teacherProfAfterSettle = store.getTeacherProfile(t.id, true)!;
-  assert.equal(teacherProfAfterSettle.stats.paidAmount, 600);
-  assert.equal(teacherProfAfterSettle.stats.unpaidAmount, 0);
+  assert.equal(teacherProfAfterSettle.stats!.paidAmount, 600);
+  assert.equal(teacherProfAfterSettle.stats!.unpaidAmount, 0);
 
   // Student 2 registers with 0 DZD paid, attends 1 session, then cancels -> teacher still earns 300 DZD
   const reg2 = store.registerEnrollment({
@@ -669,9 +689,102 @@ test('Teacher share and payout are 100% independent of student credit (teacher i
   assert.equal(cancelS2.refundAmount, 0);
 
   const teacherProf2 = store.getTeacherProfile(t.id, true)!;
-  assert.equal(teacherProf2.stats.unpaidAmount, 300);
+  assert.equal(teacherProf2.stats!.unpaidAmount, 300);
 
   // Cancelled subscription does not leak into totalCredit or future attendance credit alerts
   const credits = store.listCredits();
   assert.equal(credits.totalAmount, 0);
 });
+
+test('Observer views redact all teacher percentages, shares, monthly income, payouts, and school profit splits', () => {
+  const { store, t, s, pkg } = makeStore();
+  const [card] = store.generateNewBarcodes(1);
+  const reg = store.registerEnrollment({
+    mode: 'new',
+    fullName: 'خالد زغدود',
+    parentPhone: '0661998877',
+    level: '3AS',
+    packageId: pkg.id,
+    paidAmount: 2000,
+    barcode: card,
+  });
+
+  const scan = store.scanAttendance({ subscriptionId: reg.subscriptionId });
+  assert.equal(scan.status, 'success');
+  store.payTeacher(t.id);
+
+  // Teachers overview for observer omits percentage, unpaidSessions, unpaidAmount, and subject teacherPercentage
+  const obsTeachers = store.getTeachersOverview(false);
+  assert.equal(obsTeachers.teachers.length, 1);
+  const obsT = obsTeachers.teachers[0] as unknown as Record<string, unknown>;
+  assert.equal('percentage' in obsT, false);
+  assert.equal('unpaidSessions' in obsT, false);
+  assert.equal('unpaidAmount' in obsT, false);
+  assert.equal(obsTeachers.teachers[0].subjects.length, 2);
+  const obsSubj = obsTeachers.teachers[0].subjects[0] as unknown as Record<string, unknown>;
+  assert.equal('teacherPercentage' in obsSubj, false);
+
+  // Director sees full teacher overview
+  const dirTeachers = store.getTeachersOverview(true);
+  const dirT = dirTeachers.teachers[0] as { percentage?: number; unpaidAmount?: number };
+  assert.equal(dirT.percentage, 60);
+  assert.equal(dirT.unpaidAmount, 0);
+
+  // Teacher profile for observer omits percentage, stats, monthlyIncome, payouts, while preserving groups/students
+  const obsProf = store.getTeacherProfile(t.id, false)!;
+  assert.equal('percentage' in (obsProf.teacher as unknown as Record<string, unknown>), false);
+  assert.equal('teacherPercentage' in (obsProf.subjects[0] as unknown as Record<string, unknown>), false);
+  assert.equal(obsProf.stats, null);
+  assert.equal(obsProf.monthlyIncome.length, 0);
+  assert.equal(obsProf.payouts.length, 0);
+  assert.equal(obsProf.students.length, 1);
+  assert.equal(obsProf.students[0].studentName, 'خالد زغدود');
+
+  // Student profile for observer omits teacherPercentage in attendances
+  const obsStudProf = store.getStudentProfile(reg.studentId, false)!;
+  assert.equal(obsStudProf.attendances.length, 1);
+  assert.equal('teacherPercentage' in (obsStudProf.attendances[0] as unknown as Record<string, unknown>), false);
+
+  // Daily stats & revenue for observer omit teacherPercentage, totalSchoolShare, teacherShares, schoolShare
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const obsDailyStats = store.getDailyAttendanceStats(todayStr, false);
+  assert.equal(obsDailyStats.totalSchoolShare, null);
+  assert.equal('teacherPercentage' in (obsDailyStats.attendances[0] as unknown as Record<string, unknown>), false);
+
+  const obsDailyRev = store.getDailyRevenue(todayStr, undefined, false);
+  assert.equal(obsDailyRev.teacherShares, null);
+  assert.equal(obsDailyRev.schoolShare, null);
+  assert.equal(obsDailyRev.cashReceived, 2000);
+  assert.equal(obsDailyRev.sessionsValue, 500);
+
+  // Dashboard summary for observer omits teacherPercentage in recentAttendances and teacherShares/schoolProfit
+  const obsDash = store.getDashboardSummary(false);
+  assert.equal(obsDash.todayStats.teacherShares, null);
+  assert.equal(obsDash.todayStats.schoolProfit, null);
+  assert.equal('teacherPercentage' in (obsDash.recentAttendances[0] as unknown as Record<string, unknown>), false);
+  assert.equal(s.id > 0, true);
+});
+
+test('Multiple observer devices (two or more) can pair simultaneously and operate independently', () => {
+  const { store } = makeStore();
+  const code = store.getPairingCode();
+
+  const dev1 = store.pairObserverDevice(code, 'جهاز المراقب 1', '192.168.1.21');
+  const dev2 = store.pairObserverDevice(code, 'جهاز المراقب 2', '192.168.1.22');
+
+  assert.notEqual(dev1.deviceId, dev2.deviceId);
+  assert.notEqual(dev1.deviceToken, dev2.deviceToken);
+  assert.equal(store.verifyPairedDevice(dev1.deviceId, dev1.deviceToken), true);
+  assert.equal(store.verifyPairedDevice(dev2.deviceId, dev2.deviceToken), true);
+
+  const devices = store.listPairedDevices();
+  assert.equal(devices.length, 2);
+
+  // Disconnecting device 1 keeps device 2 connected
+  store.revokePairedDevice(dev1.deviceId);
+  assert.equal(store.verifyPairedDevice(dev1.deviceId, dev1.deviceToken), false);
+  assert.equal(store.verifyPairedDevice(dev2.deviceId, dev2.deviceToken), true);
+  assert.equal(store.listPairedDevices().length, 1);
+  assert.equal(store.listPairedDevices()[0].id, dev2.deviceId);
+});
+
