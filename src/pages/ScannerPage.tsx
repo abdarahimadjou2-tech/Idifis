@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BadgeCheck,
   Banknote,
   CheckCircle2,
+  LogOut,
   MessageCircle,
   Package,
   QrCode,
@@ -24,6 +26,7 @@ import {
   buildWhatsAppDesktopUrl,
   DEFAULT_DROPIN_SESSION_PRICE,
   formatArabicDateTime,
+  formatDurationArabic,
 } from '../shared/rules';
 import {
   PackageItem,
@@ -352,7 +355,34 @@ export function ScannerPage({
   };
 
   const handleUndoCurrentScan = async () => {
-    if (outcome?.status !== 'success' && outcome?.status !== 'package_session_success') return;
+    if (!outcome) return;
+    if (outcome.status === 'staff_checkin' || outcome.status === 'staff_checkout') {
+      setUndoBusy(true);
+      try {
+        const res = await apiRequest<{ deleted: boolean; reopenedCheckIn: boolean }>(
+          `/api/staff/attendance/${outcome.attendance.id}/undo`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ mode: 'auto' }),
+          }
+        );
+        notify(
+          'success',
+          res.reopenedCheckIn
+            ? 'تم التراجع عن تسجيل الانصراف وإبقاء الموظف متواجداً'
+            : 'تم التراجع عن تسجيل دخول الموظف'
+        );
+        resetForNextScan();
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'تعذر التراجع عن حركة الموظف');
+      } finally {
+        setUndoBusy(false);
+        setConfirmUndo(false);
+      }
+      return;
+    }
+
+    if (outcome.status !== 'success' && outcome.status !== 'package_session_success') return;
     setUndoBusy(true);
     try {
       await apiRequest(`/api/attendances/${outcome.attendance.id}/undo`, {
@@ -391,7 +421,7 @@ export function ScannerPage({
           <div>
             <h1 className="font-display text-2xl md:text-3xl font-bold">ماسح الحضور</h1>
             <p className="text-sm text-blue-100 mt-1">
-              امسح بطاقة التلميذ أو باركود الباقة (للدفع بالحصة) — يعمل تلقائياً وبسرعة
+              امسح بطاقة التلميذ أو الموظف (دخول/انصراف) أو باركود الباقة (للدفع بالحصة) — يعمل تلقائياً وبسرعة
             </p>
           </div>
           <div className="bg-white/15 backdrop-blur-sm border border-white/25 rounded-xl px-4 py-2.5 text-center shrink-0">
@@ -425,7 +455,7 @@ export function ScannerPage({
                 autoFocus
                 value={barcodeInput}
                 onChange={(e) => setBarcodeInput(e.target.value)}
-                placeholder="امسح بطاقة التلميذ أو باركود الباقة هنا ثم اضغط Enter"
+                placeholder="امسح بطاقة التلميذ أو الموظف أو باركود الباقة هنا ثم اضغط Enter"
                 className="w-full pr-12 pl-4 py-4 rounded-xl border-2 border-blue-400 bg-blue-50/40 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 text-xl font-bold text-center tabular-nums"
               />
             </div>
@@ -711,11 +741,178 @@ export function ScannerPage({
                 </div>
               )}
 
+              {outcome.status === 'staff_checkin' && (
+                <div className="rounded-2xl border-2 border-teal-400 bg-teal-50 p-6 space-y-4">
+                  <div className="flex items-center gap-3 text-teal-950">
+                    <BadgeCheck className="w-9 h-9 text-teal-700 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">تم تسجيل دخول الموظف</h2>
+                      <div className="text-sm text-teal-800">بداية مناوبة عمل جديدة</div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white/85 rounded-xl p-4 border border-teal-200">
+                    <div>
+                      <div className="text-xs text-slate-500">الموظف</div>
+                      <div className="font-bold text-slate-900">{outcome.staff.fullName}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">الوظيفة</div>
+                      <div className="font-bold text-slate-900">{outcome.staff.roleTitle}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">وقت الدخول</div>
+                      <div className="font-bold text-emerald-700 tabular-nums">
+                        {formatArabicDateTime(outcome.attendance.checkInAt)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={resetForNextScan}
+                      className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+                    >
+                      متابعة المسح
+                    </button>
+                    {confirmUndo ? (
+                      <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
+                        <span className="text-xs font-bold text-red-800">تأكيد التراجع؟</span>
+                        <button
+                          type="button"
+                          disabled={undoBusy}
+                          onClick={handleUndoCurrentScan}
+                          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {undoBusy ? 'جارٍ التراجع…' : 'نعم، تراجع'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndo(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                        >
+                          لا
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUndo(true)}
+                        className="px-4 py-2.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-700 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                        <span>تراجع عن الدخول</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {outcome.status === 'staff_checkout' && (
+                <div className="rounded-2xl border-2 border-blue-400 bg-blue-50 p-6 space-y-4">
+                  <div className="flex items-center gap-3 text-blue-950">
+                    <LogOut className="w-9 h-9 text-blue-700 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-2xl font-bold">تم تسجيل انصراف الموظف</h2>
+                      <div className="text-sm text-blue-800">تم إغلاق المناوبة وحساب ساعات العمل</div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 bg-white/85 rounded-xl p-4 border border-blue-200">
+                    <div>
+                      <div className="text-xs text-slate-500">الموظف</div>
+                      <div className="font-bold text-slate-900">{outcome.staff.fullName}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">الوظيفة</div>
+                      <div className="font-bold text-slate-900">{outcome.staff.roleTitle}</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">وقت الخروج</div>
+                      <div className="font-bold text-blue-700 tabular-nums">
+                        {outcome.attendance.checkOutAt
+                          ? formatArabicDateTime(outcome.attendance.checkOutAt)
+                          : '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-slate-500">مدة العمل</div>
+                      <div className="font-bold text-teal-700 text-lg tabular-nums">
+                        {formatDurationArabic(outcome.attendance.durationMinutes)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={resetForNextScan}
+                      className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white font-semibold text-sm"
+                    >
+                      متابعة المسح
+                    </button>
+                    {confirmUndo ? (
+                      <div className="flex items-center gap-2 bg-red-50 border border-red-200 rounded-xl px-3 py-1.5">
+                        <span className="text-xs font-bold text-red-800">تأكيد التراجع؟</span>
+                        <button
+                          type="button"
+                          disabled={undoBusy}
+                          onClick={handleUndoCurrentScan}
+                          className="px-3 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                        >
+                          {undoBusy ? 'جارٍ التراجع…' : 'نعم، تراجع'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmUndo(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-xs font-semibold"
+                        >
+                          لا
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUndo(true)}
+                        className="px-4 py-2.5 rounded-xl bg-white border border-red-200 hover:bg-red-50 text-red-700 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <Undo2 className="w-4 h-4" />
+                        <span>تراجع عن الانصراف</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {outcome.status === 'staff_inactive' && (
+                <div className="rounded-2xl border-2 border-amber-300 bg-amber-50 p-6 space-y-3">
+                  <div className="flex items-center gap-3 text-amber-950">
+                    <AlertTriangle className="w-8 h-8 text-amber-600 shrink-0" />
+                    <div>
+                      <h2 className="font-display text-xl font-bold">
+                        بطاقة الموظف موقوفة — {outcome.staff.fullName}
+                      </h2>
+                      <p className="text-sm text-amber-800">
+                        فعّل البطاقة من صفحة «حضور الموظفين» للسماح بتسجيل الدخول والانصراف.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={resetForNextScan}
+                    className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm"
+                  >
+                    متابعة المسح
+                  </button>
+                </div>
+              )}
+
               {outcome.status === 'unknown_card' && (
                 <div className="rounded-2xl border-2 border-red-300 bg-red-50 p-6 space-y-3">
                   <h2 className="font-display text-xl font-bold text-red-900">بطاقة غير معروفة</h2>
                   <p className="text-sm text-red-800">
-                    هذه البطاقة غير مرتبطة بأي تلميذ أو باقة في النظام.
+                    هذه البطاقة غير مرتبطة بأي تلميذ أو موظف أو باقة في النظام.
                   </p>
                   <button
                     type="button"

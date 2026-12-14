@@ -788,3 +788,111 @@ test('Multiple observer devices (two or more) can pair simultaneously and operat
   assert.equal(store.listPairedDevices()[0].id, dev2.deviceId);
 });
 
+test('Staff barcode attendance handles check-in, check-out, unified scanner routing, badge rotation, inactive blocking, undo, monthly summary, and backup roundtrip', () => {
+  const { store } = makeStore();
+
+  const staff = store.createStaff({
+    fullName: 'أمين بوزيد',
+    roleTitle: 'أستاذ',
+    phone: '0661234567',
+  });
+  assert.equal(staff.badgeCode.startsWith('203'), true);
+  assert.equal(isValidEan13(staff.badgeCode), true);
+  assert.equal(staff.active, true);
+
+  // Check-in via scanStaffAttendance with idempotency
+  const checkIn = store.scanStaffAttendance({
+    barcode: staff.badgeCode,
+    actorName: 'عجو عبد الرحيم',
+    clientMutationId: 'staff-mut-1',
+    nowIso: '2026-12-14T08:00:00.000Z',
+  });
+  assert.equal(checkIn.status, 'staff_checkin');
+  if (checkIn.status === 'staff_checkin') {
+    assert.equal(checkIn.staff.id, staff.id);
+    assert.equal(checkIn.attendance.workDate, '2026-12-14');
+    assert.equal(checkIn.attendance.checkOutAt, null);
+  }
+
+  // Idempotent retry returns same check-in without toggling to check-out
+  const checkInDup = store.scanStaffAttendance({
+    barcode: staff.badgeCode,
+    clientMutationId: 'staff-mut-1',
+    nowIso: '2026-12-14T08:05:00.000Z',
+  });
+  assert.equal(checkInDup.status, 'staff_checkin');
+
+  // Unified main gate scanner routes 203... barcode to check-out
+  const checkOut = store.scanAttendance({
+    barcode: staff.badgeCode,
+    actorName: 'عجو عبد الرحيم',
+    nowIso: '2026-12-14T12:30:00.000Z',
+  });
+  assert.equal(checkOut.status, 'staff_checkout');
+  if (checkOut.status === 'staff_checkout') {
+    assert.equal(checkOut.attendance.durationMinutes, 270);
+    assert.equal(checkOut.attendance.checkOutAt, '2026-12-14T12:30:00.000Z');
+  }
+
+  // Undo check-out reopens the open shift
+  if (checkOut.status === 'staff_checkout') {
+    const undone = store.undoStaffAttendance(checkOut.attendance.id, 'auto');
+    assert.equal(undone.reopenedCheckIn, true);
+    assert.equal(undone.deleted, false);
+  }
+
+  // Re-close shift at 13:00 (300 mins = 5h)
+  const reClosed = store.scanStaffAttendance({
+    barcode: staff.badgeCode,
+    nowIso: '2026-12-14T13:00:00.000Z',
+  });
+  assert.equal(reClosed.status, 'staff_checkout');
+  if (reClosed.status === 'staff_checkout') {
+    assert.equal(reClosed.attendance.durationMinutes, 300);
+  }
+
+  // Overview & monthly hours summary
+  const overview = store.getStaffAttendanceOverview({ date: '2026-12-14', month: '2026-12' });
+  assert.equal(overview.stats.totalStaff, 1);
+  assert.equal(overview.stats.activeStaff, 1);
+  assert.equal(overview.stats.checkedInNow, 0);
+  assert.equal(overview.stats.checkedInTodayCount, 1);
+  assert.equal(overview.stats.completedTodayCount, 1);
+  assert.equal(overview.stats.totalWorkedMinutesToday, 300);
+  assert.equal(overview.monthlySummary[0].daysWorked, 1);
+  assert.equal(overview.monthlySummary[0].completedShiftsCount, 1);
+  assert.equal(overview.monthlySummary[0].totalMinutes, 300);
+
+  // Deactivating staff blocks scans
+  store.updateStaff(staff.id, { active: false });
+  const blocked = store.scanStaffAttendance({ barcode: staff.badgeCode });
+  assert.equal(blocked.status, 'staff_inactive');
+  store.updateStaff(staff.id, { active: true });
+
+  // Rotating badge invalidates old barcode and activates new 203... barcode
+  const oldCode = staff.badgeCode;
+  const rotatedCode = store.rotateStaffBadge(staff.id);
+  assert.equal(rotatedCode.startsWith('203'), true);
+  assert.equal(isValidEan13(rotatedCode), true);
+  assert.notEqual(rotatedCode, oldCode);
+  assert.equal(store.scanStaffAttendance({ barcode: oldCode }).status, 'unknown_staff_card');
+
+  const secondCheckIn = store.scanStaffAttendance({
+    barcode: rotatedCode,
+    nowIso: '2026-12-15T09:00:00.000Z',
+  });
+  assert.equal(secondCheckIn.status, 'staff_checkin');
+
+  // Backup export & import preserves staff and staff_attendances
+  const backup = store.exportBackupJson();
+  assert.equal(backup.tables.staff.length, 1);
+  assert.equal(backup.tables.staff_attendances.length, 2);
+  store.importBackupJson(backup);
+
+  const afterRestore = store.getStaffAttendanceOverview({ date: '2026-12-14', month: '2026-12' });
+  assert.equal(afterRestore.staff.length, 1);
+  assert.equal(afterRestore.staff[0].badgeCode, rotatedCode);
+  assert.equal(afterRestore.monthlySummary[0].daysWorked, 2);
+  assert.equal(afterRestore.monthlySummary[0].openShiftsCount, 1);
+});
+

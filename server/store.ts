@@ -4,6 +4,7 @@ import {
   buildAttendanceMessageText,
   calculateCredit,
   calculateSessionValue,
+  calculateShiftDurationMinutes,
   calculateSubscriptionCancelRefund,
   calculateTeacherShare,
   canRenewSubscription,
@@ -15,6 +16,7 @@ import {
   generateEan13,
   generateObserverEan13,
   generatePackageEan13,
+  generateStaffEan13,
   getTwoHourWindowBounds,
   isValidAlgerianPhone,
   isValidLevel,
@@ -35,6 +37,10 @@ import {
   PackageItem,
   PaymentRecord,
   ScanOutcome,
+  StaffAttendanceRecord,
+  StaffMember,
+  StaffMonthlySummaryRow,
+  StaffScanOutcome,
   Student,
   Subject,
   Subscription,
@@ -498,6 +504,13 @@ export class SchoolStore {
         existingSet.add(r.badgeCode);
       }
 
+      const staffBadgeRows = this.db
+        .prepare('SELECT badgeCode FROM staff')
+        .all() as Array<{ badgeCode: string }>;
+      for (const r of staffBadgeRows) {
+        existingSet.add(r.badgeCode);
+      }
+
       const now = this.nowIso();
       const insIssued = this.db.prepare(
         'INSERT INTO issued_barcodes (barcode, sequenceNum, createdAt, printedAt) VALUES (?, ?, ?, NULL)'
@@ -931,7 +944,9 @@ export class SchoolStore {
     barcode?: string;
     studentId?: number;
     subscriptionId?: number;
+    actorName?: string;
     clientMutationId?: string;
+    nowIso?: string;
   }): ScanOutcome {
     const tx = this.db.transaction((): ScanOutcome => {
       if (input.clientMutationId) {
@@ -982,6 +997,20 @@ export class SchoolStore {
                 subject: subj,
                 defaultSessionPrice: this.getDropInSessionPrice(),
               };
+            }
+          }
+          const staffMatch = this.db
+            .prepare('SELECT id FROM staff WHERE badgeCode = ?')
+            .get(cleanBarcode) as { id: number } | undefined;
+          if (staffMatch) {
+            const staffOutcome = this.executeStaffScanInTx({
+              staffId: staffMatch.id,
+              actorName: input.actorName,
+              clientMutationId: input.clientMutationId,
+              nowIso: input.nowIso,
+            });
+            if (staffOutcome.status !== 'unknown_staff_card') {
+              return staffOutcome;
             }
           }
           return { status: 'unknown_card' };
@@ -2882,6 +2911,470 @@ export class SchoolStore {
     this.db.prepare('DELETE FROM observer_notes WHERE id = ?').run(noteId);
   }
 
+  // ================= STAFF / EMPLOYEE ATTENDANCE =================
+
+  private generateStaffBadgeCode(): string {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      const candidate = generateStaffEan13(100000000 + crypto.randomInt(899999999));
+      const exists = this.db.prepare('SELECT 1 FROM staff WHERE badgeCode = ?').get(candidate);
+      if (!exists) return candidate;
+    }
+    return generateStaffEan13(100000000 + (Date.now() % 899999999));
+  }
+
+  private hydrateStaffMember(row: {
+    id: number;
+    fullName: string;
+    roleTitle: string;
+    phone: string;
+    badgeCode: string;
+    active: number;
+    createdAt: string;
+  }): StaffMember {
+    const today = this.todayPrefix();
+    const todayRows = this.db
+      .prepare(
+        `SELECT id, checkInAt, checkOutAt, durationMinutes
+         FROM staff_attendances
+         WHERE staffId = ? AND workDate = ?
+         ORDER BY checkInAt DESC, id DESC`
+      )
+      .all(row.id, today) as Array<{
+      id: number;
+      checkInAt: string;
+      checkOutAt: string | null;
+      durationMinutes: number | null;
+    }>;
+
+    const openShift = todayRows.find((r) => r.checkOutAt === null) ?? null;
+    let todayWorkedMinutes = 0;
+    let lastEventAt: string | null = null;
+
+    for (const r of todayRows) {
+      if (r.durationMinutes !== null) {
+        todayWorkedMinutes += r.durationMinutes;
+      }
+      const ev = r.checkOutAt || r.checkInAt;
+      if (!lastEventAt || ev > lastEventAt) {
+        lastEventAt = ev;
+      }
+    }
+
+    return {
+      id: row.id,
+      fullName: row.fullName,
+      roleTitle: row.roleTitle,
+      phone: row.phone,
+      badgeCode: row.badgeCode,
+      active: Boolean(row.active),
+      createdAt: row.createdAt,
+      currentlyCheckedIn: Boolean(openShift),
+      openCheckInAt: openShift ? openShift.checkInAt : null,
+      lastEventAt,
+      todayWorkedMinutes,
+    };
+  }
+
+  listStaff(): StaffMember[] {
+    const rows = this.db
+      .prepare('SELECT * FROM staff ORDER BY active DESC, fullName ASC, id DESC')
+      .all() as Array<{
+      id: number;
+      fullName: string;
+      roleTitle: string;
+      phone: string;
+      badgeCode: string;
+      active: number;
+      createdAt: string;
+    }>;
+    return rows.map((r) => this.hydrateStaffMember(r));
+  }
+
+  createStaff(input: { fullName: string; roleTitle: string; phone?: string }): StaffMember {
+    const fullName = (input.fullName ?? '').trim();
+    const roleTitle = (input.roleTitle ?? '').trim();
+    const phone = (input.phone ?? '').trim();
+    if (!fullName) {
+      throw new Error('أدخل اسم الموظف كاملاً');
+    }
+    if (!roleTitle) {
+      throw new Error('أدخل الوظيفة أو المنصب');
+    }
+    if (phone && !/^[\d+\s()-]{8,20}$/.test(phone)) {
+      throw new Error('رقم الهاتف غير صالح');
+    }
+
+    const badgeCode = this.generateStaffBadgeCode();
+    const createdAt = this.nowIso();
+    const info = this.db
+      .prepare(
+        'INSERT INTO staff (fullName, roleTitle, phone, badgeCode, active, createdAt) VALUES (?, ?, ?, ?, 1, ?)'
+      )
+      .run(fullName, roleTitle, phone, badgeCode, createdAt);
+    const id = Number(info.lastInsertRowid);
+    return {
+      id,
+      fullName,
+      roleTitle,
+      phone,
+      badgeCode,
+      active: true,
+      createdAt,
+      currentlyCheckedIn: false,
+      openCheckInAt: null,
+      lastEventAt: null,
+      todayWorkedMinutes: 0,
+    };
+  }
+
+  updateStaff(
+    staffId: number,
+    input: { fullName?: string; roleTitle?: string; phone?: string; active?: boolean }
+  ): StaffMember {
+    const existing = this.db.prepare('SELECT * FROM staff WHERE id = ?').get(staffId) as
+      | {
+          id: number;
+          fullName: string;
+          roleTitle: string;
+          phone: string;
+          badgeCode: string;
+          active: number;
+          createdAt: string;
+        }
+      | undefined;
+    if (!existing) {
+      throw new Error('الموظف غير موجود');
+    }
+
+    const fullName = input.fullName !== undefined ? input.fullName.trim() : existing.fullName;
+    const roleTitle = input.roleTitle !== undefined ? input.roleTitle.trim() : existing.roleTitle;
+    const phone = input.phone !== undefined ? input.phone.trim() : existing.phone;
+    const active = input.active !== undefined ? (input.active ? 1 : 0) : existing.active;
+
+    if (!fullName) throw new Error('أدخل اسم الموظف كاملاً');
+    if (!roleTitle) throw new Error('أدخل الوظيفة أو المنصب');
+    if (phone && !/^[\d+\s()-]{8,20}$/.test(phone)) {
+      throw new Error('رقم الهاتف غير صالح');
+    }
+
+    this.db
+      .prepare('UPDATE staff SET fullName = ?, roleTitle = ?, phone = ?, active = ? WHERE id = ?')
+      .run(fullName, roleTitle, phone, active, staffId);
+
+    const updated = this.db.prepare('SELECT * FROM staff WHERE id = ?').get(staffId) as typeof existing;
+    return this.hydrateStaffMember(updated);
+  }
+
+  rotateStaffBadge(staffId: number): string {
+    const existing = this.db.prepare('SELECT id FROM staff WHERE id = ?').get(staffId);
+    if (!existing) {
+      throw new Error('الموظف غير موجود');
+    }
+    const fresh = this.generateStaffBadgeCode();
+    this.db.prepare('UPDATE staff SET badgeCode = ? WHERE id = ?').run(fresh, staffId);
+    return fresh;
+  }
+
+  deleteStaff(staffId: number): void {
+    const existing = this.db.prepare('SELECT id FROM staff WHERE id = ?').get(staffId);
+    if (!existing) {
+      throw new Error('الموظف غير موجود');
+    }
+    this.db.prepare('DELETE FROM staff WHERE id = ?').run(staffId);
+  }
+
+  private executeStaffScanInTx(input: {
+    barcode?: string;
+    staffId?: number;
+    actorName?: string;
+    note?: string;
+    clientMutationId?: string;
+    nowIso?: string;
+  }): StaffScanOutcome {
+    if (input.clientMutationId) {
+      const prev = this.db
+        .prepare('SELECT resultJson FROM processed_mutations WHERE clientMutationId = ?')
+        .get(input.clientMutationId) as { resultJson: string } | undefined;
+      if (prev) {
+        return JSON.parse(prev.resultJson) as StaffScanOutcome;
+      }
+    }
+
+    let staffRow:
+      | {
+          id: number;
+          fullName: string;
+          roleTitle: string;
+          phone: string;
+          badgeCode: string;
+          active: number;
+          createdAt: string;
+        }
+      | undefined;
+
+    if (input.staffId) {
+      staffRow = this.db.prepare('SELECT * FROM staff WHERE id = ?').get(input.staffId) as typeof staffRow;
+    } else if (input.barcode) {
+      staffRow = this.db
+        .prepare('SELECT * FROM staff WHERE badgeCode = ?')
+        .get(input.barcode.trim()) as typeof staffRow;
+    }
+
+    if (!staffRow) {
+      return { status: 'unknown_staff_card' };
+    }
+
+    if (!staffRow.active) {
+      return {
+        status: 'staff_inactive',
+        staff: this.hydrateStaffMember(staffRow),
+      };
+    }
+
+    const nowDate = input.nowIso ? new Date(input.nowIso) : new Date();
+    const now = nowDate.toISOString();
+    const workDate = this.todayPrefix(nowDate);
+    const recordedBy = (input.actorName ?? '').trim();
+    const note = (input.note ?? '').trim();
+
+    // Look for an open shift today (or within the last 14 hours across midnight)
+    const openShift = this.db
+      .prepare(
+        `SELECT * FROM staff_attendances
+         WHERE staffId = ? AND checkOutAt IS NULL
+         ORDER BY checkInAt DESC, id DESC
+         LIMIT 1`
+      )
+      .get(staffRow.id) as
+      | {
+          id: number;
+          staffId: number;
+          workDate: string;
+          checkInAt: string;
+          checkOutAt: string | null;
+          durationMinutes: number | null;
+          recordedBy: string;
+          note: string;
+        }
+      | undefined;
+
+    const canCloseOpenShift =
+      openShift &&
+      (openShift.workDate === workDate ||
+        nowDate.getTime() - new Date(openShift.checkInAt).getTime() <= 14 * 60 * 60 * 1000);
+
+    let outcome: StaffScanOutcome;
+
+    if (canCloseOpenShift && openShift) {
+      const durationMinutes = calculateShiftDurationMinutes(openShift.checkInAt, now);
+      const nextNote = note || openShift.note;
+      this.db
+        .prepare(
+          'UPDATE staff_attendances SET checkOutAt = ?, durationMinutes = ?, note = ? WHERE id = ?'
+        )
+        .run(now, durationMinutes, nextNote, openShift.id);
+
+      const attendance: StaffAttendanceRecord = {
+        id: openShift.id,
+        staffId: staffRow.id,
+        staffName: staffRow.fullName,
+        roleTitle: staffRow.roleTitle,
+        badgeCode: staffRow.badgeCode,
+        workDate: openShift.workDate,
+        checkInAt: openShift.checkInAt,
+        checkOutAt: now,
+        durationMinutes,
+        recordedBy: openShift.recordedBy || recordedBy,
+        note: nextNote,
+      };
+      outcome = {
+        status: 'staff_checkout',
+        staff: this.hydrateStaffMember(staffRow),
+        attendance,
+      };
+    } else {
+      const info = this.db
+        .prepare(
+          `INSERT INTO staff_attendances (staffId, workDate, checkInAt, checkOutAt, durationMinutes, recordedBy, note)
+           VALUES (?, ?, ?, NULL, NULL, ?, ?)`
+        )
+        .run(staffRow.id, workDate, now, recordedBy, note);
+
+      const attendance: StaffAttendanceRecord = {
+        id: Number(info.lastInsertRowid),
+        staffId: staffRow.id,
+        staffName: staffRow.fullName,
+        roleTitle: staffRow.roleTitle,
+        badgeCode: staffRow.badgeCode,
+        workDate,
+        checkInAt: now,
+        checkOutAt: null,
+        durationMinutes: null,
+        recordedBy,
+        note,
+      };
+      outcome = {
+        status: 'staff_checkin',
+        staff: this.hydrateStaffMember(staffRow),
+        attendance,
+      };
+    }
+
+    if (input.clientMutationId) {
+      this.db
+        .prepare(
+          'INSERT INTO processed_mutations (clientMutationId, resultJson, createdAt) VALUES (?, ?, ?)'
+        )
+        .run(input.clientMutationId, JSON.stringify(outcome), now);
+    }
+
+    return outcome;
+  }
+
+  scanStaffAttendance(input: {
+    barcode?: string;
+    staffId?: number;
+    actorName?: string;
+    note?: string;
+    clientMutationId?: string;
+    nowIso?: string;
+  }): StaffScanOutcome {
+    const tx = this.db.transaction(() => this.executeStaffScanInTx(input));
+    return tx();
+  }
+
+  undoStaffAttendance(
+    attendanceId: number,
+    mode: 'auto' | 'delete' = 'auto'
+  ): { attendanceId: number; deleted: boolean; reopenedCheckIn: boolean } {
+    const tx = this.db.transaction(() => {
+      const row = this.db
+        .prepare('SELECT id, checkOutAt FROM staff_attendances WHERE id = ?')
+        .get(attendanceId) as { id: number; checkOutAt: string | null } | undefined;
+      if (!row) {
+        throw new Error('سجل حضور الموظف غير موجود');
+      }
+      if (mode === 'delete' || row.checkOutAt === null) {
+        this.db.prepare('DELETE FROM staff_attendances WHERE id = ?').run(attendanceId);
+        return { attendanceId, deleted: true, reopenedCheckIn: false };
+      }
+      this.db
+        .prepare('UPDATE staff_attendances SET checkOutAt = NULL, durationMinutes = NULL WHERE id = ?')
+        .run(attendanceId);
+      return { attendanceId, deleted: false, reopenedCheckIn: true };
+    });
+    return tx();
+  }
+
+  getStaffAttendanceOverview(params?: { date?: string; month?: string }) {
+    const date =
+      params?.date && /^\d{4}-\d{2}-\d{2}$/.test(params.date)
+        ? params.date
+        : this.todayPrefix();
+    const month =
+      params?.month && /^\d{4}-\d{2}$/.test(params.month)
+        ? params.month
+        : date.slice(0, 7);
+
+    const staffList = this.listStaff();
+
+    const records = this.db
+      .prepare(
+        `SELECT sa.id, sa.staffId, st.fullName as staffName, st.roleTitle, st.badgeCode,
+                sa.workDate, sa.checkInAt, sa.checkOutAt, sa.durationMinutes, sa.recordedBy, sa.note
+         FROM staff_attendances sa
+         JOIN staff st ON st.id = sa.staffId
+         WHERE sa.workDate = ?
+         ORDER BY sa.checkInAt DESC, sa.id DESC`
+      )
+      .all(date) as StaffAttendanceRecord[];
+
+    const checkedInStaffSet = new Set<number>();
+    let completedTodayCount = 0;
+    let totalWorkedMinutesToday = 0;
+
+    for (const rec of records) {
+      checkedInStaffSet.add(rec.staffId);
+      if (rec.checkOutAt !== null) {
+        completedTodayCount += 1;
+        totalWorkedMinutesToday += rec.durationMinutes ?? 0;
+      }
+    }
+
+    const monthlyRaw = this.db
+      .prepare(
+        `SELECT staffId, workDate, checkOutAt, durationMinutes
+         FROM staff_attendances
+         WHERE substr(workDate, 1, 7) = ?`
+      )
+      .all(month) as Array<{
+      staffId: number;
+      workDate: string;
+      checkOutAt: string | null;
+      durationMinutes: number | null;
+    }>;
+
+    const monthAggMap = new Map<
+      number,
+      {
+        days: Set<string>;
+        shiftsCount: number;
+        completedShiftsCount: number;
+        openShiftsCount: number;
+        totalMinutes: number;
+      }
+    >();
+    for (const r of monthlyRaw) {
+      const entry = monthAggMap.get(r.staffId) ?? {
+        days: new Set<string>(),
+        shiftsCount: 0,
+        completedShiftsCount: 0,
+        openShiftsCount: 0,
+        totalMinutes: 0,
+      };
+      entry.days.add(r.workDate);
+      entry.shiftsCount += 1;
+      if (r.checkOutAt !== null) {
+        entry.completedShiftsCount += 1;
+        entry.totalMinutes += r.durationMinutes ?? 0;
+      } else {
+        entry.openShiftsCount += 1;
+      }
+      monthAggMap.set(r.staffId, entry);
+    }
+
+    const monthlySummary: StaffMonthlySummaryRow[] = staffList.map((st) => {
+      const agg = monthAggMap.get(st.id);
+      return {
+        staffId: st.id,
+        fullName: st.fullName,
+        roleTitle: st.roleTitle,
+        active: st.active,
+        daysWorked: agg?.days.size ?? 0,
+        shiftsCount: agg?.shiftsCount ?? 0,
+        completedShiftsCount: agg?.completedShiftsCount ?? 0,
+        openShiftsCount: agg?.openShiftsCount ?? 0,
+        totalMinutes: agg?.totalMinutes ?? 0,
+      };
+    });
+
+    return {
+      date,
+      month,
+      staff: staffList,
+      records,
+      stats: {
+        totalStaff: staffList.length,
+        activeStaff: staffList.filter((s) => s.active).length,
+        checkedInNow: staffList.filter((s) => s.currentlyCheckedIn).length,
+        checkedInTodayCount: checkedInStaffSet.size,
+        completedTodayCount,
+        totalWorkedMinutesToday,
+      },
+      monthlySummary,
+    };
+  }
+
   // ================= BACKUP EXPORT & ATOMIC IMPORT =================
 
   exportBackupJson() {
@@ -2902,6 +3395,8 @@ export class SchoolStore {
       payments: this.db.prepare('SELECT * FROM payments').all(),
       message_queue: this.db.prepare('SELECT * FROM message_queue').all(),
       observer_notes: this.db.prepare('SELECT * FROM observer_notes').all(),
+      staff: this.db.prepare('SELECT * FROM staff').all(),
+      staff_attendances: this.db.prepare('SELECT * FROM staff_attendances').all(),
     };
     return {
       schemaVersion: 1,
@@ -2992,10 +3487,25 @@ export class SchoolStore {
       }
     }
 
+    if (Array.isArray(data.tables.staff_attendances)) {
+      const staffIds = new Set(
+        Array.isArray(data.tables.staff)
+          ? (data.tables.staff as Array<{ id: number }>).map((st) => st.id)
+          : []
+      );
+      for (const sa of data.tables.staff_attendances as Array<{ staffId: number }>) {
+        if (!staffIds.has(sa.staffId)) {
+          throw new Error('خطأ في روابط حضور الموظفين');
+        }
+      }
+    }
+
     const tx = this.db.transaction(() => {
       this.db.pragma('foreign_keys = OFF');
       const deleteOrder = [
         'processed_mutations',
+        'staff_attendances',
+        'staff',
         'observer_notes',
         'message_queue',
         'payments',
@@ -3151,6 +3661,26 @@ export class SchoolStore {
             'updatedAt',
           ],
           data.tables!.observer_notes as Record<string, unknown>[]
+        );
+      }
+
+      if (Array.isArray(data.tables!.staff)) {
+        insertRows(
+          'staff',
+          ['id', 'fullName', 'roleTitle', 'phone', 'badgeCode', 'active', 'createdAt'],
+          (data.tables!.staff as Record<string, unknown>[]).map((st) => ({
+            ...st,
+            phone: st.phone ?? '',
+            active: st.active === false || st.active === 0 ? 0 : 1,
+          }))
+        );
+      }
+
+      if (Array.isArray(data.tables!.staff_attendances)) {
+        insertRows(
+          'staff_attendances',
+          ['id', 'staffId', 'workDate', 'checkInAt', 'checkOutAt', 'durationMinutes', 'recordedBy', 'note'],
+          data.tables!.staff_attendances as Record<string, unknown>[]
         );
       }
 

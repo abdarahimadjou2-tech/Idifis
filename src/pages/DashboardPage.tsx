@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  BadgeCheck,
   Banknote,
   CalendarCheck2,
   CheckCircle,
@@ -471,6 +472,14 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
             >
               <ClipboardList className="w-5 h-5 text-blue-700 shrink-0" />
               <span>ملاحظات المراقبين (كل ساعتين)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('staff_attendance')}
+              className="flex items-center gap-3 px-4 py-3.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-900 border border-teal-200 font-semibold text-sm transition-colors sm:col-span-2"
+            >
+              <BadgeCheck className="w-5 h-5 text-teal-700 shrink-0" />
+              <span>حضور وانصراف الموظفين (بالبطاقة)</span>
             </button>
           </div>
         </section>

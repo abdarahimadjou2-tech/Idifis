@@ -165,6 +165,65 @@ export interface OfflineQueuedScan {
   queuedAt: string;
 }
 
+export interface StaffMember {
+  id: number;
+  fullName: string;
+  roleTitle: string;
+  phone: string;
+  badgeCode: string;
+  active: boolean;
+  createdAt: string;
+  currentlyCheckedIn?: boolean;
+  openCheckInAt?: string | null;
+  lastEventAt?: string | null;
+  todayWorkedMinutes?: number;
+}
+
+export interface StaffAttendanceRecord {
+  id: number;
+  staffId: number;
+  staffName: string;
+  roleTitle: string;
+  badgeCode: string;
+  workDate: string;
+  checkInAt: string;
+  checkOutAt: string | null;
+  durationMinutes: number | null;
+  recordedBy: string;
+  note: string;
+}
+
+export interface StaffMonthlySummaryRow {
+  staffId: number;
+  fullName: string;
+  roleTitle: string;
+  active: boolean;
+  daysWorked: number;
+  shiftsCount: number;
+  completedShiftsCount: number;
+  openShiftsCount: number;
+  totalMinutes: number;
+}
+
+export type StaffScanOutcome =
+  | {
+      status: 'staff_checkin';
+      staff: StaffMember;
+      attendance: StaffAttendanceRecord;
+    }
+  | {
+      status: 'staff_checkout';
+      staff: StaffMember;
+      attendance: StaffAttendanceRecord;
+    }
+  | {
+      status: 'staff_inactive';
+      staff: StaffMember;
+    }
+  | {
+      status: 'unknown_staff_card';
+    };
+
 export type ScanOutcome =
   | {
       status: 'success';
@@ -189,6 +248,20 @@ export type ScanOutcome =
       amount: number;
       attendance: AttendanceRecord;
       payment: PaymentRecord;
+    }
+  | {
+      status: 'staff_checkin';
+      staff: StaffMember;
+      attendance: StaffAttendanceRecord;
+    }
+  | {
+      status: 'staff_checkout';
+      staff: StaffMember;
+      attendance: StaffAttendanceRecord;
+    }
+  | {
+      status: 'staff_inactive';
+      staff: StaffMember;
     }
   | {
       status: 'choose_subject';

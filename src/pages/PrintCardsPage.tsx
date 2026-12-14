@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BadgeCheck,
   CheckCircle2,
   Download,
   Eye,
@@ -19,6 +20,10 @@ import {
   ObserverBadgePrintableCard,
 } from '../components/ObserverBadgeCard';
 import {
+  buildStaffBadgesPrintableHtml,
+  StaffBadgePrintableCard,
+} from '../components/StaffBadgeCard';
+import {
   apiRequest,
   getDesktopBridge,
   LOGO_PATH,
@@ -33,7 +38,13 @@ import {
   pickPreferredLanUrl,
   SCHOOL_PHONE,
 } from '../shared/rules';
-import { PackageItem, Subject, UserPublic, UserWithBadge } from '../shared/types';
+import {
+  PackageItem,
+  StaffMember,
+  Subject,
+  UserPublic,
+  UserWithBadge,
+} from '../shared/types';
 
 interface BarcodeRegistryStats {
   totalIssued: number;
@@ -42,7 +53,11 @@ interface BarcodeRegistryStats {
   lastPrintedAt: string | null;
 }
 
-type PrintTab = 'student_cards' | 'package_barcodes' | 'observer_badges';
+export type PrintTab =
+  | 'student_cards'
+  | 'package_barcodes'
+  | 'observer_badges'
+  | 'staff_badges';
 
 function escapeHtml(input: string): string {
   return input
@@ -238,13 +253,23 @@ function PackagePrintableCard({
 
 export function PrintCardsPage({
   user,
+  initialTab,
   notify,
 }: {
   user: UserPublic;
+  initialTab?: PrintTab;
   notify: (type: 'success' | 'error', msg: string) => void;
 }) {
   const isDirector = user.role === 'director';
-  const [activeTab, setActiveTab] = useState<PrintTab>('student_cards');
+  const [activeTab, setActiveTab] = useState<PrintTab>(() =>
+    initialTab && (isDirector || initialTab !== 'observer_badges') ? initialTab : 'student_cards'
+  );
+
+  useEffect(() => {
+    if (initialTab && (isDirector || initialTab !== 'observer_badges')) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab, isDirector]);
 
   // Student cards state
   const [count, setCount] = useState(8);
@@ -275,6 +300,13 @@ export function PrintCardsPage({
   const [obsPreviewOpen, setObsPreviewOpen] = useState(false);
   const obsContainerRef = useRef<HTMLDivElement | null>(null);
 
+  // Staff attendance badges state
+  const [staffList, setStaffList] = useState<StaffMember[]>([]);
+  const [selectedStaffIds, setSelectedStaffIds] = useState<number[]>([]);
+  const [staffActiveOnly, setStaffActiveOnly] = useState(true);
+  const [staffPreviewOpen, setStaffPreviewOpen] = useState(false);
+  const staffContainerRef = useRef<HTMLDivElement | null>(null);
+
   const desktop = getDesktopBridge();
   const hasDesktopPdf = Boolean(desktop?.previewPdf);
 
@@ -293,6 +325,13 @@ export function PrintCardsPage({
         if (typeof cat.dropInSessionPrice === 'number' && cat.dropInSessionPrice > 0) {
           setDropInSessionPrice(cat.dropInSessionPrice);
         }
+      })
+      .catch(() => {});
+
+    apiRequest<StaffMember[]>('/api/staff')
+      .then((list) => {
+        setStaffList(list);
+        setSelectedStaffIds(list.filter((s) => s.active).map((s) => s.id));
       })
       .catch(() => {});
 
@@ -379,6 +418,29 @@ export function PrintCardsPage({
   const toggleObserverSelection = (obsId: number) => {
     setSelectedObserverIds((prev) =>
       prev.includes(obsId) ? prev.filter((id) => id !== obsId) : [...prev, obsId]
+    );
+  };
+
+  const visibleStaff = useMemo(() => {
+    return staffActiveOnly ? staffList.filter((s) => s.active) : staffList;
+  }, [staffList, staffActiveOnly]);
+
+  const selectedStaff = useMemo(() => {
+    const idSet = new Set(selectedStaffIds);
+    return visibleStaff.filter((s) => idSet.has(s.id));
+  }, [visibleStaff, selectedStaffIds]);
+
+  const staffPages = useMemo(() => {
+    const out: StaffMember[][] = [];
+    for (let i = 0; i < selectedStaff.length; i += 8) {
+      out.push(selectedStaff.slice(i, i + 8));
+    }
+    return out;
+  }, [selectedStaff]);
+
+  const toggleStaffSelection = (staffId: number) => {
+    setSelectedStaffIds((prev) =>
+      prev.includes(staffId) ? prev.filter((id) => id !== staffId) : [...prev, staffId]
     );
   };
 
@@ -798,6 +860,75 @@ export function PrintCardsPage({
     }
   };
 
+  const handleStaffPrint = async () => {
+    try {
+      await triggerPrintPage();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر بدء الطباعة');
+    }
+  };
+
+  const handleStaffPreview = async () => {
+    if (hasDesktopPdf) {
+      setPdfBusy(true);
+      try {
+        await previewPrintPdf();
+      } catch (err) {
+        notify('error', err instanceof Error ? err.message : 'تعذر فتح معاينة PDF');
+      } finally {
+        setPdfBusy(false);
+      }
+      return;
+    }
+    setStaffPreviewOpen(true);
+  };
+
+  const handleStaffSavePdf = async () => {
+    setPdfBusy(true);
+    try {
+      const savedPath = await savePrintPdf();
+      if (savedPath) {
+        notify('success', 'تم حفظ ملف بطاقات الموظفين بصيغة PDF');
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر حفظ ملف PDF');
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const handleDownloadStaffHtml = () => {
+    const container = staffContainerRef.current;
+    if (!container || selectedStaff.length === 0) return;
+
+    const svgByStaffId = new Map<number, string>();
+    const cardEls = container.querySelectorAll<HTMLElement>('[data-staff-badge]');
+    cardEls.forEach((el) => {
+      const staffId = Number(el.dataset.staffBadge);
+      const svg = el.querySelector('svg');
+      if (staffId && svg) {
+        svgByStaffId.set(staffId, svg.outerHTML);
+      }
+    });
+
+    const htmlDoc = buildStaffBadgesPrintableHtml({
+      staffList: selectedStaff,
+      svgByStaffId,
+      logoSrc: transparentLogoUrl || LOGO_PATH,
+    });
+
+    const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `edifice-staff-badges-${new Date().toISOString().slice(0, 10)}.html`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify('success', 'تم تنزيل ملف بطاقات الموظفين الجاهز للطباعة');
+  };
+
   return (
     <div className="space-y-6">
       {/* Mode Switcher */}
@@ -826,6 +957,18 @@ export function PrintCardsPage({
           >
             <Package className="w-4 h-4" />
             <span>باركودات الباقات (الدفع بالحصة)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('staff_badges')}
+            className={`px-4 py-2 rounded-xl text-sm font-bold flex items-center gap-2 transition-colors ${
+              activeTab === 'staff_badges'
+                ? 'bg-teal-700 text-white shadow-sm'
+                : 'text-slate-600 hover:text-slate-900 hover:bg-blue-50'
+            }`}
+          >
+            <BadgeCheck className="w-4 h-4" />
+            <span>بطاقات الموظفين</span>
           </button>
           {isDirector && (
             <button
@@ -1235,6 +1378,223 @@ export function PrintCardsPage({
                               pkg={p}
                               subject={subjectMap.get(p.subjectId)}
                               dropInSessionPrice={dropInSessionPrice}
+                              logoSrc={transparentLogoUrl}
+                              compact
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      ) : activeTab === 'staff_badges' ? (
+        <>
+          <div className="no-print space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h1 className="font-display text-2xl font-bold text-slate-900">
+                  طباعة بطاقات الموظفين (الحضور والانصراف)
+                </h1>
+                <p className="text-sm text-slate-500 mt-0.5">
+                  تحمل كل بطاقة باركود EAN-13 خاصاً بالموظف (يبدأ بـ 203) يُقرأ مباشرة عند الدخول والانصراف
+                </p>
+              </div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-blue-100 p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStaffActiveOnly((v) => !v)}
+                    className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold transition-colors ${
+                      staffActiveOnly
+                        ? 'bg-teal-50 border-teal-400 text-teal-900'
+                        : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
+                    }`}
+                  >
+                    {staffActiveOnly ? 'النشطون فقط ✓' : 'عرض الكل'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStaffIds(visibleStaff.map((s) => s.id))}
+                    className="px-3.5 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-xs font-bold"
+                  >
+                    تحديد الكل
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedStaffIds([])}
+                    className="px-3.5 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-600 text-xs font-bold"
+                  >
+                    إلغاء التحديد
+                  </button>
+                </div>
+
+                {selectedStaff.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={pdfBusy}
+                      onClick={handleStaffPreview}
+                      className="px-4 py-2.5 rounded-xl bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Eye className="w-4 h-4" />
+                      <span>{hasDesktopPdf ? 'معاينة PDF للطباعة' : 'معاينة قبل الطباعة'}</span>
+                    </button>
+
+                    {hasDesktopPdf && (
+                      <button
+                        type="button"
+                        disabled={pdfBusy}
+                        onClick={handleStaffSavePdf}
+                        className="px-4 py-2.5 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 font-semibold text-sm flex items-center gap-2"
+                      >
+                        <FileDown className="w-4 h-4" />
+                        <span>حفظ PDF</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleDownloadStaffHtml}
+                      className="px-4 py-2.5 rounded-xl border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>تنزيل للطباعة</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleStaffPrint}
+                      className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>طباعة ({selectedStaff.length})</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {visibleStaff.length > 0 && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {visibleStaff.map((st) => {
+                    const checked = selectedStaffIds.includes(st.id);
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => toggleStaffSelection(st.id)}
+                        className={`px-3 py-2 rounded-xl border text-xs font-semibold transition-colors flex items-center gap-2 ${
+                          checked
+                            ? 'bg-teal-50 border-teal-400 text-teal-900'
+                            : 'bg-white border-slate-200 text-slate-500 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] ${
+                            checked ? 'bg-teal-700 text-white' : 'border border-slate-300'
+                          }`}
+                        >
+                          {checked ? '✓' : ''}
+                        </span>
+                        <span>
+                          {st.fullName} ({st.roleTitle})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {visibleStaff.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-blue-100 p-10 text-center text-sm text-slate-500 no-print">
+              لا يوجد موظفون مسجلون حالياً. يمكنك إضافة الموظفين من صفحة «حضور الموظفين».
+            </div>
+          ) : selectedStaff.length === 0 ? (
+            <div className="bg-white rounded-2xl border border-blue-100 p-10 text-center text-sm text-slate-500 no-print">
+              اختر موظفاً واحداً على الأقل لعرض وطباعة بطاقته.
+            </div>
+          ) : (
+            <div ref={staffContainerRef} className="space-y-8 print:space-y-0">
+              {staffPages.map((pageStaff, pIdx) => (
+                <div
+                  key={pIdx}
+                  className="bg-white p-6 rounded-2xl border border-blue-100 print:border-0 print:p-0 print:rounded-none print:shadow-none break-after-page last:break-after-auto"
+                >
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 print:grid-cols-2 print:gap-3">
+                    {pageStaff.map((st) => (
+                      <StaffBadgePrintableCard
+                        key={st.id}
+                        staff={st}
+                        logoSrc={transparentLogoUrl}
+                        withDataAttr
+                      />
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {staffPreviewOpen && selectedStaff.length > 0 && (
+            <div className="no-print fixed inset-0 z-50 bg-slate-900/60 flex flex-col p-4 md:p-6">
+              <div className="bg-white rounded-2xl border border-teal-200 max-w-5xl w-full mx-auto flex flex-col max-h-full shadow-2xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-teal-100 flex flex-wrap items-center justify-between gap-3 bg-teal-50/60">
+                  <div>
+                    <h2 className="font-display text-lg font-bold text-slate-900">
+                      معاينة طباعة بطاقات الموظفين — ورق A4
+                    </h2>
+                    <p className="text-xs text-slate-600 tabular-nums">
+                      {selectedStaff.length} بطاقة موزعة على {staffPages.length} صفحة
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleDownloadStaffHtml}
+                      className="px-3.5 py-2 rounded-xl border border-teal-200 bg-white hover:bg-teal-50 text-teal-800 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>تنزيل نسخة جاهزة للطباعة (HTML)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStaffPrint}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <Printer className="w-4 h-4" />
+                      <span>طباعة الآن</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStaffPreviewOpen(false)}
+                      aria-label="إغلاق المعاينة"
+                      className="p-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="overflow-y-auto bg-slate-200/75 p-4 md:p-6 space-y-6">
+                  {staffPages.map((pageStaff, pIdx) => (
+                    <div key={pIdx} className="max-w-[794px] mx-auto space-y-2">
+                      <div className="text-xs font-bold text-slate-600 text-center tabular-nums">
+                        صفحة {pIdx + 1} من {staffPages.length}
+                      </div>
+                      <div className="bg-white rounded-lg shadow-md border border-slate-300 p-6">
+                        <div className="grid grid-cols-2 gap-3">
+                          {pageStaff.map((st) => (
+                            <StaffBadgePrintableCard
+                              key={st.id}
+                              staff={st}
                               logoSrc={transparentLogoUrl}
                               compact
                             />

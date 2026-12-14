@@ -80,6 +80,14 @@ export function generateObserverEan13(sequenceOrSeed: number): string {
   return `${base12}${computeEan13CheckDigit(base12)}`;
 }
 
+export function generateStaffEan13(sequenceOrSeed: number): string {
+  if (!Number.isInteger(sequenceOrSeed) || sequenceOrSeed < 1 || sequenceOrSeed > 999999999) {
+    throw new Error('Invalid staff barcode sequence number');
+  }
+  const base12 = `203${String(sequenceOrSeed).padStart(9, '0')}`;
+  return `${base12}${computeEan13CheckDigit(base12)}`;
+}
+
 export function isValidEan13(barcode: string): boolean {
   if (!/^\d{13}$/.test(barcode)) return false;
   const expected = computeEan13CheckDigit(barcode.slice(0, 12));
@@ -94,6 +102,11 @@ export function isValidObserverBadgeCode(code: string): boolean {
   return /^EDF-[A-Z0-9]{8,16}$/.test(clean);
 }
 
+export function isValidStaffBadgeCode(code: string): boolean {
+  const clean = code.trim();
+  return /^203\d{10}$/.test(clean) && isValidEan13(clean);
+}
+
 export function extractCounterFrom200Barcode(barcode: string): number {
   if (!isValidEan13(barcode) || !barcode.startsWith('200')) return 0;
   return Number(barcode.slice(3, 12));
@@ -105,6 +118,39 @@ export function calculateCredit(price: number, paidAmount: number): number {
 
 export const DEFAULT_DROPIN_SESSION_PRICE = 400;
 export const SCHOOL_PHONE = '+213 770 23 42 16';
+export const STAFF_ROLE_SUGGESTIONS = [
+  'أستاذ',
+  'مراقب',
+  'إداري',
+  'استقبال',
+  'عون أمن',
+  'عامل نظافة',
+] as const;
+
+export function calculateShiftDurationMinutes(checkInIso: string, checkOutIso: string): number {
+  const inMs = new Date(checkInIso).getTime();
+  const outMs = new Date(checkOutIso).getTime();
+  if (!Number.isFinite(inMs) || !Number.isFinite(outMs) || outMs <= inMs) {
+    return 0;
+  }
+  return Math.round((outMs - inMs) / 60000);
+}
+
+export function formatDurationArabic(minutes: number | null | undefined): string {
+  if (minutes === null || minutes === undefined || !Number.isFinite(minutes) || minutes < 0) {
+    return '—';
+  }
+  const total = Math.round(minutes);
+  const hours = Math.floor(total / 60);
+  const mins = total % 60;
+  if (hours === 0) {
+    return `${mins} د`;
+  }
+  if (mins === 0) {
+    return `${hours} س`;
+  }
+  return `${hours} س و ${mins} د`;
+}
 
 export function calculateSessionValue(price: number, totalSessions: number): number {
   if (totalSessions <= 0) return 0;

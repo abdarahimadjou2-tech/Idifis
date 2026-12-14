@@ -336,10 +336,15 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
   app.post('/api/scan', requireAuth, (req: AuthedRequest, res) => {
     try {
       const isDirector = req.user!.role === 'director';
-      const outcome = store.scanAttendance(req.body);
+      const outcome = store.scanAttendance({
+        ...(req.body || {}),
+        actorName: req.user!.name,
+      });
       if (outcome.status === 'success') {
         broadcastDataChanged('attendance');
         waSender.notifyNewQueuedMessages();
+      } else if (outcome.status === 'staff_checkin' || outcome.status === 'staff_checkout') {
+        broadcastDataChanged('staff_attendance');
       }
       if (!isDirector) {
         if (outcome.status === 'success') {
@@ -708,6 +713,131 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       }
       const isDirector = req.user!.role === 'director';
       res.json(store.getDailyRevenue(dateParam, slotStartIso, isDirector));
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  // ==================== STAFF / EMPLOYEE ATTENDANCE ====================
+
+  app.get('/api/staff', requireAuth, (_req, res) => {
+    try {
+      res.json(store.listStaff());
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/staff', requireAuth, requireDirector, (req, res) => {
+    try {
+      const { fullName, roleTitle, phone } = (req.body || {}) as {
+        fullName?: string;
+        roleTitle?: string;
+        phone?: string;
+      };
+      const member = store.createStaff({
+        fullName: String(fullName ?? ''),
+        roleTitle: String(roleTitle ?? ''),
+        phone: phone !== undefined ? String(phone) : '',
+      });
+      broadcastDataChanged('staff');
+      res.json(member);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.patch('/api/staff/:id', requireAuth, requireDirector, (req, res) => {
+    try {
+      const { fullName, roleTitle, phone, active } = (req.body || {}) as {
+        fullName?: string;
+        roleTitle?: string;
+        phone?: string;
+        active?: boolean;
+      };
+      const updated = store.updateStaff(Number(req.params.id), {
+        fullName,
+        roleTitle,
+        phone,
+        active,
+      });
+      broadcastDataChanged('staff');
+      res.json(updated);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/staff/:id/rotate-badge', requireAuth, requireDirector, (req, res) => {
+    try {
+      const badgeCode = store.rotateStaffBadge(Number(req.params.id));
+      broadcastDataChanged('staff');
+      res.json({ badgeCode });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.delete('/api/staff/:id', requireAuth, requireDirector, (req, res) => {
+    try {
+      store.deleteStaff(Number(req.params.id));
+      broadcastDataChanged('staff');
+      res.json({ ok: true });
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.get('/api/staff/attendance', requireAuth, (req, res) => {
+    try {
+      const dateParam = typeof req.query.date === 'string' ? req.query.date : undefined;
+      const monthParam = typeof req.query.month === 'string' ? req.query.month : undefined;
+      if (dateParam && !/^\d{4}-\d{2}-\d{2}$/.test(dateParam)) {
+        res.status(400).json({ error: 'صيغة التاريخ غير صالحة' });
+        return;
+      }
+      if (monthParam && !/^\d{4}-\d{2}$/.test(monthParam)) {
+        res.status(400).json({ error: 'صيغة الشهر غير صالحة' });
+        return;
+      }
+      res.json(store.getStaffAttendanceOverview({ date: dateParam, month: monthParam }));
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/staff/scan', requireAuth, (req: AuthedRequest, res) => {
+    try {
+      const { barcode, staffId, note, clientMutationId } = (req.body || {}) as {
+        barcode?: string;
+        staffId?: number;
+        note?: string;
+        clientMutationId?: string;
+      };
+      const outcome = store.scanStaffAttendance({
+        barcode: barcode !== undefined ? String(barcode) : undefined,
+        staffId: staffId !== undefined && staffId !== null ? Number(staffId) : undefined,
+        actorName: req.user!.name,
+        note: note !== undefined ? String(note) : undefined,
+        clientMutationId,
+      });
+      if (outcome.status === 'staff_checkin' || outcome.status === 'staff_checkout') {
+        broadcastDataChanged('staff_attendance');
+      }
+      res.json(outcome);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/staff/attendance/:id/undo', requireAuth, (req, res) => {
+    try {
+      const mode = (req.body as { mode?: 'auto' | 'delete' } | undefined)?.mode === 'delete'
+        ? 'delete'
+        : 'auto';
+      const result = store.undoStaffAttendance(Number(req.params.id), mode);
+      broadcastDataChanged('staff_attendance');
+      res.json(result);
     } catch (err) {
       handleErr(res, err);
     }

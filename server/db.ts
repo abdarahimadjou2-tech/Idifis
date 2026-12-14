@@ -207,6 +207,28 @@ export function createDatabase(dbFilePath?: string): Database.Database {
       FOREIGN KEY (groupId) REFERENCES groups(id) ON DELETE SET NULL
     );
 
+    CREATE TABLE IF NOT EXISTS staff (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      fullName TEXT NOT NULL,
+      roleTitle TEXT NOT NULL,
+      phone TEXT NOT NULL DEFAULT '',
+      badgeCode TEXT NOT NULL UNIQUE,
+      active INTEGER NOT NULL DEFAULT 1,
+      createdAt TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS staff_attendances (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      staffId INTEGER NOT NULL,
+      workDate TEXT NOT NULL,
+      checkInAt TEXT NOT NULL,
+      checkOutAt TEXT,
+      durationMinutes INTEGER,
+      recordedBy TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      FOREIGN KEY (staffId) REFERENCES staff(id) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_subs_barcode ON subscriptions(barcode);
     CREATE INDEX IF NOT EXISTS idx_subs_student ON subscriptions(studentId);
     CREATE INDEX IF NOT EXISTS idx_att_student ON attendances(studentId);
@@ -218,6 +240,9 @@ export function createDatabase(dbFilePath?: string): Database.Database {
     CREATE INDEX IF NOT EXISTS idx_notes_date ON observer_notes(createdAt);
     CREATE INDEX IF NOT EXISTS idx_issued_barcodes_seq ON issued_barcodes(sequenceNum);
     CREATE INDEX IF NOT EXISTS idx_issued_barcodes_printed ON issued_barcodes(printedAt);
+    CREATE INDEX IF NOT EXISTS idx_staff_badge ON staff(badgeCode);
+    CREATE INDEX IF NOT EXISTS idx_staff_att_staff_date ON staff_attendances(staffId, workDate);
+    CREATE INDEX IF NOT EXISTS idx_staff_att_date ON staff_attendances(workDate);
   `);
 
   // Safe migration if an existing DB was created before 'sent'/'failed' statuses

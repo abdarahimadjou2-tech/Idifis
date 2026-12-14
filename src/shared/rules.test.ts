@@ -8,6 +8,7 @@ import {
   buildWhatsAppDesktopUrl,
   calculateCredit,
   calculateSessionValue,
+  calculateShiftDurationMinutes,
   calculateSubscriptionCancelRefund,
   calculateTeacherShare,
   canRenewSubscription,
@@ -16,13 +17,16 @@ import {
   DEFAULT_DROPIN_SESSION_PRICE,
   filterUnpaidAttendancesForMonth,
   formatAlgerianWhatsAppPhone,
+  formatDurationArabic,
   formatTwoHourPeriodLabel,
   formatWhatsAppJid,
   generateEan13,
   generateObserverEan13,
   generatePackageEan13,
+  generateStaffEan13,
   isValidAlgerianPhone,
   isValidEan13,
+  isValidStaffBadgeCode,
   parseObserverScanPayload,
   pickPreferredLanUrl,
   SCHOOL_PHONE,
@@ -369,5 +373,37 @@ test('Default session price is 400 DA, school phone matches, and logo extractor 
   assert.equal(data[(16 * w + 8) * 4 + 3], 255);
   // Bottom text-zone slate hole cleared
   assert.equal(data[(16 * w + 10) * 4 + 3], 0);
+});
+
+test('Staff EAN-13 barcode generation (203...), validation, and shift duration formatting', () => {
+  const b1 = generateStaffEan13(1);
+  const b2 = generateStaffEan13(98765);
+  assert.equal(b1.startsWith('203'), true);
+  assert.equal(b1.length, 13);
+  assert.equal(isValidEan13(b1), true);
+  assert.equal(isValidStaffBadgeCode(b1), true);
+  assert.equal(isValidStaffBadgeCode(b2), true);
+  assert.notEqual(b1, b2);
+
+  // Reject non-203 barcodes and tampered check digits
+  assert.equal(isValidStaffBadgeCode(generateEan13(1)), false);
+  assert.equal(isValidStaffBadgeCode(generatePackageEan13(1)), false);
+  assert.equal(isValidStaffBadgeCode(generateObserverEan13(1)), false);
+  const badCheck = b1.slice(0, 12) + ((Number(b1[12]) + 1) % 10);
+  assert.equal(isValidStaffBadgeCode(badCheck), false);
+
+  // Shift duration calculations & Arabic formatting
+  assert.equal(
+    calculateShiftDurationMinutes('2026-12-14T08:00:00.000Z', '2026-12-14T12:30:00.000Z'),
+    270
+  );
+  assert.equal(
+    calculateShiftDurationMinutes('2026-12-14T12:00:00.000Z', '2026-12-14T11:00:00.000Z'),
+    0
+  );
+  assert.equal(formatDurationArabic(null), '—');
+  assert.equal(formatDurationArabic(45), '45 د');
+  assert.equal(formatDurationArabic(120), '2 س');
+  assert.equal(formatDurationArabic(270), '4 س و 30 د');
 });
 

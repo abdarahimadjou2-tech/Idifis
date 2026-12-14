@@ -20,9 +20,10 @@ import { CreditsPage } from './pages/CreditsPage';
 import { DailyRevenuePage } from './pages/DailyRevenuePage';
 import { DashboardPage } from './pages/DashboardPage';
 import { NotesPage } from './pages/NotesPage';
-import { PrintCardsPage } from './pages/PrintCardsPage';
+import { PrintCardsPage, PrintTab } from './pages/PrintCardsPage';
 import { RegisterStudentPage } from './pages/RegisterStudentPage';
 import { ScannerPage } from './pages/ScannerPage';
+import { StaffAttendancePage } from './pages/StaffAttendancePage';
 import { StudentProfilePage, StudentsPage } from './pages/StudentsPage';
 import { TeacherProfilePage, TeachersPage } from './pages/TeachersPage';
 import { TodayAttendancePage } from './pages/TodayAttendancePage';
@@ -40,6 +41,7 @@ export default function App() {
   const [pageHistory, setPageHistory] = useState<PageKey[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState<number | null>(null);
   const [selectedTeacherId, setSelectedTeacherId] = useState<number | null>(null);
+  const [printCardsTab, setPrintCardsTab] = useState<PrintTab>('student_cards');
   const [refreshTick, setRefreshTick] = useState(0);
   const [pendingMessagesCount, setPendingMessagesCount] = useState(0);
   const [offlineQueueCount, setOfflineQueueCount] = useState(() => getTotalOfflineQueueCount());
@@ -50,6 +52,9 @@ export default function App() {
 
   const navigateTo = useCallback(
     (nextPage: PageKey) => {
+      if (nextPage === 'print_cards') {
+        setPrintCardsTab('student_cards');
+      }
       if (activePage !== nextPage) {
         setPageHistory((hist) => [...hist.slice(-15), activePage]);
         setActivePage(nextPage);
@@ -335,6 +340,19 @@ export default function App() {
             onBack={pageHistory.length > 0 ? goBack : undefined}
             notify={notify}
           />
+        ) : activePage === 'staff_attendance' ? (
+          <StaffAttendancePage
+            user={currentUser}
+            refreshTick={refreshTick}
+            isOffline={isOffline}
+            onOfflineQueueChange={() => setOfflineQueueCount(getTotalOfflineQueueCount())}
+            onOpenPrintStaffCards={() => {
+              setPrintCardsTab('staff_badges');
+              setPageHistory((hist) => [...hist.slice(-15), 'staff_attendance']);
+              setActivePage('print_cards');
+            }}
+            notify={notify}
+          />
         ) : activePage === 'notes' ? (
           <NotesPage
             user={currentUser}
@@ -370,7 +388,7 @@ export default function App() {
         ) : activePage === 'daily_revenue' ? (
           <DailyRevenuePage user={currentUser} refreshTick={refreshTick} notify={notify} />
         ) : activePage === 'print_cards' ? (
-          <PrintCardsPage user={currentUser} notify={notify} />
+          <PrintCardsPage user={currentUser} initialTab={printCardsTab} notify={notify} />
         ) : activePage === 'admin_finance' ? (
           <AdminFinancePage
             refreshTick={refreshTick}
