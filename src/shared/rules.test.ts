@@ -60,7 +60,10 @@ test('Algerian phone validation and WhatsApp formatting', () => {
   assert.equal(isValidAlgerianPhone('066123'), false);
 
   assert.equal(formatAlgerianWhatsAppPhone('0661234567'), '213661234567');
+  assert.equal(formatAlgerianWhatsAppPhone('+213 661-23-45-67'), '213661234567');
+  assert.equal(formatAlgerianWhatsAppPhone('00213661234567'), '213661234567');
   assert.equal(formatWhatsAppJid('0661234567'), '213661234567@s.whatsapp.net');
+  assert.equal(formatWhatsAppJid('+213 661 23 45 67'), '213661234567@s.whatsapp.net');
   assert.equal(clampAutoSendIntervalSec(2), 8);
   assert.equal(clampAutoSendIntervalSec(15), 15);
   assert.equal(clampAutoSendIntervalSec(500), 120);

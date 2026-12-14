@@ -10,6 +10,7 @@ import {
   QrCode,
   RefreshCw,
   Search,
+  Send,
   Undo2,
   User,
   XCircle,
@@ -29,6 +30,8 @@ import {
   formatDurationArabic,
 } from '../shared/rules';
 import {
+  MessageQueueItem,
+  MessageStatus,
   PackageItem,
   ScanOutcome,
   Student,
@@ -80,6 +83,15 @@ export function ScannerPage({
   const [confirmUndo, setConfirmUndo] = useState(false);
   const [undoBusy, setUndoBusy] = useState(false);
 
+  // WhatsApp auto-send live status
+  const [waState, setWaState] = useState<{
+    status: 'disconnected' | 'connecting' | 'qr' | 'connected';
+    autoSendEnabled: boolean;
+    lastError: string | null;
+  } | null>(null);
+  const [scannedMsgStatus, setScannedMsgStatus] = useState<MessageStatus | null>(null);
+  const [waSendBusy, setWaSendBusy] = useState(false);
+
   const inputRef = useRef<HTMLInputElement | null>(null);
   const pkgNameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -87,12 +99,17 @@ export function ScannerPage({
 
   const loadMeta = useCallback(async () => {
     try {
-      const [dash, studs, cat] = await Promise.all([
+      const [dash, studs, cat, wa] = await Promise.all([
         apiRequest<{ todayAttendanceCount: number }>('/api/dashboard'),
         apiRequest<Student[]>('/api/students'),
         apiRequest<{ packages: PackageItem[]; subjects: Subject[]; dropInSessionPrice?: number }>(
           '/api/catalog'
         ),
+        apiRequest<{
+          status: 'disconnected' | 'connecting' | 'qr' | 'connected';
+          autoSendEnabled: boolean;
+          lastError: string | null;
+        }>('/api/whatsapp/status').catch(() => null),
       ]);
       setTodayCount(dash.todayAttendanceCount);
       setStudents(studs);
@@ -100,6 +117,9 @@ export function ScannerPage({
       setSubjects(cat.subjects);
       if (typeof cat.dropInSessionPrice === 'number' && cat.dropInSessionPrice > 0) {
         setDropInSessionPrice(cat.dropInSessionPrice);
+      }
+      if (wa) {
+        setWaState(wa);
       }
     } catch {
       // keep existing state when offline
@@ -109,6 +129,21 @@ export function ScannerPage({
   useEffect(() => {
     loadMeta();
   }, [loadMeta, refreshTick]);
+
+  const activeScanMessageId = outcome?.status === 'success' ? outcome.message.id : null;
+  const activeScanMessageInitialStatus =
+    outcome?.status === 'success' ? outcome.message.status : null;
+
+  useEffect(() => {
+    if (!activeScanMessageId) {
+      setScannedMsgStatus(null);
+      return;
+    }
+    setScannedMsgStatus(activeScanMessageInitialStatus);
+    apiRequest<MessageQueueItem>(`/api/messages/${activeScanMessageId}`)
+      .then((m) => setScannedMsgStatus(m.status))
+      .catch(() => {});
+  }, [activeScanMessageId, activeScanMessageInitialStatus, refreshTick]);
 
   // Keep barcode input focused whenever modals are closed
   useEffect(() => {
@@ -521,6 +556,58 @@ export function ScannerPage({
                     </div>
                   )}
 
+                  {/* Live WhatsApp Auto-Send Status */}
+                  <div
+                    className={`rounded-xl px-4 py-2.5 border text-xs font-semibold flex flex-wrap items-center justify-between gap-2 ${
+                      scannedMsgStatus === 'sent'
+                        ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900'
+                        : scannedMsgStatus === 'failed'
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : waState?.status === 'connected' && waState.autoSendEnabled
+                        ? 'bg-blue-50 border-blue-200 text-blue-900'
+                        : 'bg-amber-50 border-amber-200 text-amber-900'
+                    }`}
+                  >
+                    <span>
+                      {scannedMsgStatus === 'sent'
+                        ? 'تم تمرير رسالة الولي تلقائياً عبر واتساب ✓'
+                        : scannedMsgStatus === 'failed'
+                        ? `تعذر الإرسال التلقائي عبر واتساب${waState?.lastError ? `: ${waState.lastError}` : ''}`
+                        : waState?.status === 'connected' && waState.autoSendEnabled
+                        ? 'جارٍ تمرير رسالة الولي تلقائياً عبر واتساب في الخلفية…'
+                        : waState?.status === 'connected'
+                        ? 'واتساب متصل لكن الإرسال التلقائي متوقف — يمكنك إرسالها الآن بضغطة واحدة'
+                        : 'واتساب التلقائي غير مربوط — لن تمر الرسالة تلقائياً بدون ربط الحساب في الإدارة والمالية'}
+                    </span>
+                    {waState?.status === 'connected' && scannedMsgStatus !== 'sent' && (
+                      <button
+                        type="button"
+                        disabled={waSendBusy}
+                        onClick={async () => {
+                          setWaSendBusy(true);
+                          try {
+                            await apiRequest(`/api/whatsapp/send/${outcome.message.id}`, {
+                              method: 'POST',
+                            });
+                            setScannedMsgStatus('sent');
+                            notify('success', 'تم إرسال رسالة الولي تلقائياً عبر واتساب');
+                          } catch (err) {
+                            notify(
+                              'error',
+                              err instanceof Error ? err.message : 'تعذر إرسال الرسالة'
+                            );
+                          } finally {
+                            setWaSendBusy(false);
+                          }
+                        }}
+                        className="px-3 py-1 rounded-lg bg-[#1d4ed8] hover:bg-blue-800 text-white text-xs font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <Send className="w-3 h-3" />
+                        <span>{waSendBusy ? 'جارٍ الإرسال…' : 'إرسال فوري عبر واتساب'}</span>
+                      </button>
+                    )}
+                  </div>
+
                   <div className="flex flex-wrap gap-3 pt-1">
                     <button
                       type="button"
@@ -530,24 +617,26 @@ export function ScannerPage({
                       <User className="w-4 h-4" />
                       <span>ملف التلميذ</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const url = buildWhatsAppDesktopUrl(
-                          outcome.student.parentPhone,
-                          outcome.message.body
-                        );
-                        openWhatsAppProtocol(url);
-                        apiRequest(`/api/messages/${outcome.message.id}`, {
-                          method: 'PATCH',
-                          body: JSON.stringify({ status: 'opened' }),
-                        }).catch(() => {});
-                      }}
-                      className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
-                    >
-                      <MessageCircle className="w-4 h-4" />
-                      <span>إرسال رسالة للولي</span>
-                    </button>
+                    {scannedMsgStatus !== 'sent' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const url = buildWhatsAppDesktopUrl(
+                            outcome.student.parentPhone,
+                            outcome.message.body
+                          );
+                          openWhatsAppProtocol(url);
+                          apiRequest(`/api/messages/${outcome.message.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ status: 'opened' }),
+                          }).catch(() => {});
+                        }}
+                        className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center gap-2"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        <span>فتح في واتساب يدوياً</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={resetForNextScan}

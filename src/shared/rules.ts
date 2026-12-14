@@ -15,7 +15,12 @@ export function isValidAlgerianPhone(phone: string): boolean {
 }
 
 export function formatAlgerianWhatsAppPhone(phone: string): string {
-  const cleaned = phone.trim().replace(/\s+/g, '');
+  let cleaned = phone.trim().replace(/[\s\-()]+/g, '');
+  if (cleaned.startsWith('+')) {
+    cleaned = cleaned.slice(1);
+  } else if (cleaned.startsWith('00')) {
+    cleaned = cleaned.slice(2);
+  }
   if (/^0[567]\d{8}$/.test(cleaned)) {
     return `213${cleaned.slice(1)}`;
   }

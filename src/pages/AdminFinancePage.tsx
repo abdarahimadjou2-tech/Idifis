@@ -194,6 +194,16 @@ export function AdminFinancePage({
   }, [loadAll, refreshTick]);
 
   useEffect(() => {
+    if (waState?.status !== 'qr' && waState?.status !== 'connecting') return;
+    const timer = setInterval(() => {
+      apiRequest<typeof waState>('/api/whatsapp/status')
+        .then((next) => setWaState(next))
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [waState?.status]);
+
+  useEffect(() => {
     loadTransparentLogoDataUrl(LOGO_PATH)
       .then((url) => setTransparentLogoUrl(url))
       .catch(() => {});
@@ -219,6 +229,24 @@ export function AdminFinancePage({
       notify('success', 'تم فصل واتساب التلقائي');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر فصل واتساب');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleWaSendAllNow = async () => {
+    setBusy(true);
+    try {
+      const res = await apiRequest<{ pendingCount: number }>('/api/whatsapp/send-all', {
+        method: 'POST',
+      });
+      if (res.pendingCount === 0) {
+        notify('success', 'لا توجد رسائل معلقة في الطابور حالياً');
+      } else {
+        notify('success', `بدأ الإرسال التلقائي لـ ${res.pendingCount} رسالة معلقة`);
+      }
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر بدء الإرسال');
     } finally {
       setBusy(false);
     }
@@ -1276,14 +1304,24 @@ export function AdminFinancePage({
                   <span>تفعيل الربط وعرض رمز QR</span>
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={handleWaDisconnect}
-                  className="px-4 py-2.5 rounded-xl border border-red-200 text-red-700 hover:bg-red-50 text-sm font-semibold"
-                >
-                  فصل واتساب
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleWaSendAllNow}
+                    className="px-4 py-2.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white text-sm font-semibold disabled:opacity-50"
+                  >
+                    إرسال الرسائل المعلقة الآن
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleWaDisconnect}
+                    className="px-4 py-2.5 rounded-xl border border-red-200 text-red-700 hover:bg-red-50 text-sm font-semibold"
+                  >
+                    فصل واتساب
+                  </button>
+                </>
               )}
             </div>
 

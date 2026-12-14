@@ -594,6 +594,19 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
     }
   });
 
+  app.get('/api/messages/:id', requireAuth, (req, res) => {
+    try {
+      const msg = store.getMessageById(Number(req.params.id));
+      if (!msg) {
+        res.status(404).json({ error: 'الرسالة غير موجودة' });
+        return;
+      }
+      res.json(msg);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
   app.patch('/api/messages/:id', requireAuth, (req, res) => {
     try {
       const { status } = req.body as { status: MessageStatus };
@@ -659,6 +672,22 @@ export async function startSchoolServer(options: ServerStartOptions = {}) {
       };
       const state = waSender.setAutoSendConfig(Boolean(autoSendEnabled), Number(intervalSeconds));
       res.json(state);
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/whatsapp/send-all', requireAuth, (_req, res) => {
+    try {
+      res.json(waSender.sendAllPendingNow());
+    } catch (err) {
+      handleErr(res, err);
+    }
+  });
+
+  app.post('/api/whatsapp/retry-failed', requireAuth, (_req, res) => {
+    try {
+      res.json(waSender.retryFailedMessages());
     } catch (err) {
       handleErr(res, err);
     }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BadgeCheck,
   Banknote,
   CalendarCheck2,
@@ -8,6 +9,7 @@ import {
   CreditCard,
   ExternalLink,
   QrCode,
+  RefreshCw,
   Send,
   TrendingUp,
   Undo2,
@@ -68,11 +70,19 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
   const [data, setData] = useState<DashboardData | null>(null);
   const [messages, setMessages] = useState<MessageQueueItem[]>([]);
   const [msgFilter, setMsgFilter] = useState<'pending' | 'all'>('pending');
-  const [waConnected, setWaConnected] = useState(false);
-  const [waAutoSend, setWaAutoSend] = useState(false);
+  const [waStatus, setWaStatus] = useState<'disconnected' | 'connecting' | 'qr' | 'connected'>(
+    'disconnected'
+  );
+  const [waAutoSend, setWaAutoSend] = useState(true);
+  const [waIntervalSec, setWaIntervalSec] = useState(12);
+  const [waLastError, setWaLastError] = useState<string | null>(null);
   const [sendingId, setSendingId] = useState<number | null>(null);
+  const [batchWaBusy, setBatchWaBusy] = useState(false);
   const [confirmUndoId, setConfirmUndoId] = useState<number | null>(null);
   const [undoBusyId, setUndoBusyId] = useState<number | null>(null);
+
+  const waConnected = waStatus === 'connected';
+  const isDirector = user.role === 'director';
 
   const loadData = useCallback(async () => {
     try {
@@ -81,12 +91,19 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
         apiRequest<MessageQueueItem[]>(
           msgFilter === 'pending' ? '/api/messages?status=pending' : '/api/messages'
         ),
-        apiRequest<{ status: string; autoSendEnabled: boolean }>('/api/whatsapp/status'),
+        apiRequest<{
+          status: 'disconnected' | 'connecting' | 'qr' | 'connected';
+          autoSendEnabled: boolean;
+          intervalSeconds?: number;
+          lastError?: string | null;
+        }>('/api/whatsapp/status'),
       ]);
       setData(dash);
       setMessages(msgs);
-      setWaConnected(wa.status === 'connected');
+      setWaStatus(wa.status);
       setWaAutoSend(wa.autoSendEnabled);
+      setWaIntervalSec(wa.intervalSeconds ?? 12);
+      setWaLastError(wa.lastError ?? null);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : 'تعذر تحميل لوحة التحكم');
     }
@@ -106,6 +123,60 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
       notify('error', err instanceof Error ? err.message : 'تعذر إرسال الرسالة');
     } finally {
       setSendingId(null);
+    }
+  };
+
+  const handleSendAllPending = async () => {
+    setBatchWaBusy(true);
+    try {
+      const res = await apiRequest<{ pendingCount: number }>('/api/whatsapp/send-all', {
+        method: 'POST',
+      });
+      if (res.pendingCount === 0) {
+        notify('success', 'لا توجد رسائل معلقة حالياً');
+      } else {
+        notify('success', `جارٍ الإرسال التلقائي لـ ${res.pendingCount} رسالة في الخلفية`);
+      }
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر إرسال الرسائل المعلقة');
+    } finally {
+      setBatchWaBusy(false);
+    }
+  };
+
+  const handleRetryFailedMessages = async () => {
+    setBatchWaBusy(true);
+    try {
+      const res = await apiRequest<{ requeued: number }>('/api/whatsapp/retry-failed', {
+        method: 'POST',
+      });
+      if (res.requeued === 0) {
+        notify('success', 'لا توجد رسائل فاشلة لإعادة إرسالها');
+      } else {
+        notify('success', `تمت إعادة ${res.requeued} رسالة إلى طابور الإرسال التلقائي`);
+      }
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر إعادة المحاولة');
+    } finally {
+      setBatchWaBusy(false);
+    }
+  };
+
+  const handleEnableAutoSend = async () => {
+    setBatchWaBusy(true);
+    try {
+      await apiRequest('/api/whatsapp/config', {
+        method: 'POST',
+        body: JSON.stringify({ autoSendEnabled: true, intervalSeconds: waIntervalSec }),
+      });
+      notify('success', 'تم تفعيل الإرسال التلقائي للرسائل');
+      await loadData();
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : 'تعذر تفعيل الإرسال التلقائي');
+    } finally {
+      setBatchWaBusy(false);
     }
   };
 
@@ -487,40 +558,105 @@ export function DashboardPage({ user, refreshTick, onNavigate, notify }: Dashboa
 
       {/* Message Queue Panel */}
       <section className="bg-white rounded-2xl border border-blue-100 p-5 shadow-[0_2px_12px_-4px_rgba(29,78,216,0.08)]">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div className="flex flex-wrap items-center gap-3">
             <h2 className="font-display text-lg font-bold text-slate-900">طابور الرسائل</h2>
-            {waConnected && (
+            {waConnected ? (
               <span className="text-xs font-semibold text-emerald-700">
-                · واتساب التلقائي متصل {waAutoSend ? '(إرسال تلقائي مفعّل)' : '(جاهز للإرسال)'}
+                · واتساب التلقائي متصل{' '}
+                {waAutoSend ? '(الإرسال التلقائي مفعّل — بدون تدخل)' : '(الإرسال التلقائي متوقف)'}
+              </span>
+            ) : (
+              <span className="text-xs font-semibold text-amber-700">
+                · واتساب التلقائي غير متصل ({waStatus === 'connecting' ? 'جارٍ الاتصال…' : 'مفصول'})
               </span>
             )}
           </div>
-          <div className="flex items-center gap-1 p-1 bg-blue-50 rounded-xl border border-blue-100">
-            <button
-              type="button"
-              onClick={() => setMsgFilter('pending')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                msgFilter === 'pending'
-                  ? 'bg-white text-blue-800 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              المعلقة ({data?.pendingMessagesCount ?? 0})
-            </button>
-            <button
-              type="button"
-              onClick={() => setMsgFilter('all')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                msgFilter === 'all'
-                  ? 'bg-white text-blue-800 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              الكل
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {waConnected && (data?.pendingMessagesCount ?? 0) > 0 && (
+              <button
+                type="button"
+                disabled={batchWaBusy}
+                onClick={handleSendAllPending}
+                className="px-3 py-1.5 rounded-xl bg-[#1d4ed8] hover:bg-blue-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>إرسال كل المعلقة الآن</span>
+              </button>
+            )}
+            {messages.some((m) => m.status === 'failed') && (
+              <button
+                type="button"
+                disabled={batchWaBusy}
+                onClick={handleRetryFailedMessages}
+                className="px-3 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>إعادة إرسال الفاشلة</span>
+              </button>
+            )}
+            <div className="flex items-center gap-1 p-1 bg-blue-50 rounded-xl border border-blue-100">
+              <button
+                type="button"
+                onClick={() => setMsgFilter('pending')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  msgFilter === 'pending'
+                    ? 'bg-white text-blue-800 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                المعلقة ({data?.pendingMessagesCount ?? 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMsgFilter('all')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  msgFilter === 'all'
+                    ? 'bg-white text-blue-800 shadow-sm'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                الكل
+              </button>
+            </div>
           </div>
         </div>
+
+        {(!waConnected || !waAutoSend) && (
+          <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-950 font-semibold">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div>
+                {!waConnected
+                  ? waLastError ||
+                    'لإرسال رسائل الأولياء تلقائياً بدون فتح واتساب والضغط على إرسال، يجب ربط حساب واتساب المدرسة مرة واحدة.'
+                  : 'الإرسال التلقائي متوقف حالياً — لن تُرسل الرسائل المعلقة تلقائياً حتى يتم تفعيله.'}
+              </div>
+            </div>
+            {isDirector && (
+              <div className="flex items-center gap-2 shrink-0">
+                {waConnected && !waAutoSend ? (
+                  <button
+                    type="button"
+                    disabled={batchWaBusy}
+                    onClick={handleEnableAutoSend}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    تفعيل الإرسال التلقائي
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate('admin_finance')}
+                    className="px-3 py-1.5 rounded-lg bg-[#1d4ed8] hover:bg-blue-800 text-white text-xs font-bold"
+                  >
+                    ربط واتساب التلقائي الآن
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {messages.length === 0 ? (
           <div className="text-sm text-slate-500 py-8 text-center">لا توجد رسائل في الطابور حاليا.</div>

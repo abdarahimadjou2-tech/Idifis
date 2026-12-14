@@ -2425,6 +2425,20 @@ export class SchoolStore {
     return row ?? null;
   }
 
+  getPendingMessagesCount(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM message_queue WHERE status = 'pending'")
+      .get() as { cnt: number };
+    return row.cnt;
+  }
+
+  requeueFailedMessages(): number {
+    const info = this.db
+      .prepare("UPDATE message_queue SET status = 'pending' WHERE status = 'failed'")
+      .run();
+    return Number(info.changes ?? 0);
+  }
+
   queueBulkMessages(
     items: Array<{ studentId: number; studentName: string; parentPhone: string; body: string }>
   ): number {
